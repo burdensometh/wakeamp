@@ -1,0 +1,9 @@
+{
+  "confirmed": 2,
+  "saved_at": 1796025600,
+  "observations": [
+    {"agent":"leaf-a","local":"Ethernet1","remote_chassis":"leaf-b","remote_port":"Ethernet9","ttl_seconds":30,"sequence":4,"received_unix":1796025600},
+    {"agent":"leaf-b","local":"Ethernet9","remote_chassis":"leaf-a","remote_port":"Ethernet1","ttl_seconds":30,"sequence":7,"received_unix":1796025600},
+    {"agent":"leaf-a","local":"Ethernet2","remote_chassis":"unknown-tail","remote_port":"Ethernet5","ttl_seconds":30,"sequence":1,"received_unix":1796025600}
+  ]
+}

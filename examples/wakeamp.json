@@ -1,0 +1,11 @@
+{
+  "listen": "127.0.0.1:8088",
+  "state_dir": "./var/wakeamp",
+  "manual_time": "2026-11-30T08:00:00Z",
+  "inventory": {
+    "agents": {
+      "leaf-a": {"chassis":{"subtype":7,"value":"leaf-a"},"port_aliases":{"ethernet1":["eth1","Et1","Interface Ethernet1"]}},
+      "leaf-b": {"chassis":{"subtype":7,"value":"leaf-b"},"port_aliases":{"ethernet9":["eth9","Et9"]}}
+    }
+  }
+}
