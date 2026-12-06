@@ -212,6 +212,15 @@ func (s *Service) ExplainLink(id string) (topology.Explanation, bool) {
 	return view.Explain(id)
 }
 
+// CriticalLinks analyses one snapshot under one lock, so an observation,
+// expiry, or withdrawal racing the query can only change the next report.
+func (s *Service) CriticalLinks(from, to string) (topology.CriticalReport, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	view := topology.Reconcile(s.table.Snapshot(s.clock.Now()), s.inventory)
+	return view.CriticalLinks(from, to)
+}
+
 func (s *Service) Audit() verify.Report {
 	s.mu.RLock()
 	defer s.mu.RUnlock()

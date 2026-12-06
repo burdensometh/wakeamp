@@ -35,6 +35,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /v1/diff", s.diff)
 	s.mux.HandleFunc("GET /v1/statistics", s.statistics)
 	s.mux.HandleFunc("GET /v1/links/{id}/explanation", s.explain)
+	s.mux.HandleFunc("GET /v1/critical", s.critical)
 	s.mux.HandleFunc("POST /v1/observations", s.observation)
 	s.mux.HandleFunc("POST /v1/frames", s.frame)
 	s.mux.HandleFunc("POST /v1/batches", s.batch)
@@ -125,6 +126,25 @@ func (s *Server) explain(w http.ResponseWriter, r *http.Request) {
 		OK:         true,
 		Generation: view.Generation,
 		Data:       explanation,
+	})
+}
+
+func (s *Server) critical(w http.ResponseWriter, r *http.Request) {
+	from := r.URL.Query().Get("from")
+	to := r.URL.Query().Get("to")
+	if from == "" || to == "" {
+		fail(w, http.StatusBadRequest, errors.New("from and to chassis are required"))
+		return
+	}
+	report, err := s.service.CriticalLinks(from, to)
+	if err != nil {
+		fail(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, response{
+		OK:         true,
+		Generation: report.Generation,
+		Data:       report,
 	})
 }
 

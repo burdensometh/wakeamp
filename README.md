@@ -34,6 +34,7 @@ Useful endpoints:
 - `GET /v1/diff?from=<generation>` compares a retained view with the current view.
 - `GET /v1/statistics` returns neighbor and physical-link counts bound to one generation.
 - `GET /v1/links/<id>/explanation` lists the evidence, missing direction, and contradictions behind one link.
+- `GET /v1/critical?from=<chassis>&to=<chassis>` reports which physical links are the unique confirmed path between two chassis, with the generation and evidence behind each one.
 - `POST /v1/batches` atomically applies several observe/withdraw events.
 - `POST /v1/clock/advance` advances the configured manual clock and expires due evidence.
 - `POST /v1/snapshot` writes an atomic state snapshot.
@@ -54,6 +55,7 @@ The production hook interface exists to let an embedding process observe durable
 - More than one local endpoint claiming the same remote endpoint is conflicted rather than silently chosen.
 - Expiry removes evidence from derived topology; snapshots keep the terminal status so a restart cannot resurrect it.
 - Every API result is tied to a neighbor generation. Diff requests never mix rows from separate generations.
+- Unique-path reports are built from bilateral links only. Two members between one chassis pair are redundancy rather than a unique path; if only unconfirmed links could connect the pair, the report states the evidence is insufficient instead of declaring a cut. Each report is bound to one generation, so observations arriving, expiring, or being withdrawn while a query runs can only change the next report.
 
 ## Repository layout
 
