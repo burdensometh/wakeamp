@@ -163,6 +163,23 @@ func (c *Client) Batch(ctx context.Context, id string, events []state.Event) (ne
 	return snapshot, nil
 }
 
+func (c *Client) BatchStatus(ctx context.Context, id string) (state.BatchStatus, error) {
+	path := "/v1/batches/" + url.PathEscape(id)
+	var envelope response
+	if err := c.do(ctx, http.MethodGet, path, nil, &envelope); err != nil {
+		return state.BatchStatus{}, err
+	}
+	var status state.BatchStatus
+	if err := dataInto(envelope, &status); err != nil {
+		return state.BatchStatus{}, err
+	}
+	return status, nil
+}
+
+func (c *Client) Compact(ctx context.Context) error {
+	return c.do(ctx, http.MethodPost, "/v1/compact", nil, nil)
+}
+
 func (c *Client) Withdraw(ctx context.Context, agent, localPort, reason string, sequence uint64) (neighbor.Snapshot, error) {
 	input := withdrawRequest{
 		Agent:     agent,

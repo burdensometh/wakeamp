@@ -35,14 +35,20 @@ Useful endpoints:
 - `GET /v1/statistics` returns neighbor and physical-link counts bound to one generation.
 - `GET /v1/links/<id>/explanation` lists the evidence, missing direction, and contradictions behind one link.
 - `POST /v1/batches` atomically applies several observe/withdraw events.
+- `GET /v1/batches/<id>` confirms whether a batch identifier has been committed, including its checksum; works after restart and compaction.
 - `POST /v1/clock/advance` advances the configured manual clock and expires due evidence.
 - `POST /v1/snapshot` writes an atomic state snapshot.
+- `POST /v1/compact` writes a snapshot carrying the committed-batch ledger and rotates the journal.
 - `GET /v1/verify` compares online reconciliation with the independent cold implementation.
 - `GET /v1/audit` returns field-level invariant violations and the independent comparison report.
 
 ## State and recovery
 
-`state.Store` appends one checksummed JSON line per committed batch and fsyncs before publishing the new neighbor snapshot. A truncated final line is ignored on recovery. Snapshots are replaced through a temporary file. v1 observation material is read through `state.ImportV1`; only its confirmed prefix is admitted, and remaining TTL is calculated against the original receive deadline.
+`state.Store` keeps a v3 journal (`events-v3.jsonl`). Each commit appends a checksummed batch body, fsyncs, then appends a confirm marker and fsyncs again; the confirm is the commit point, and only then is the new neighbor snapshot published. On recovery a batch body without its confirm marker, a confirm marker without a body, and a truncated final line are all discarded without exposing partial topology, and the next append trims any unterminated tail before writing.
+
+A batch identifier is an idempotency key: retrying it with identical events is a no-op that takes effect only once, while the same identifier with different events is rejected. The identity is a digest of the batch id and events, so server-stamped times and generations never turn an identical retry into a conflict.
+
+Legacy `events-v2.jsonl` rows are still replayed as committed batches on recovery and are never modified; their batch ids and original checksums remain traceable through `GET /v1/batches/<id>` and `state.InspectJournal`. `snapshot-v3.json` snapshots are replaced through a temporary file and carry the committed-batch ledger, so `POST /v1/compact` can rotate the journal away and commit status stays answerable. A legacy `snapshot-v2.json` is still read when no v3 snapshot exists. v1 observation material is read through `state.ImportV1`; only its confirmed prefix is admitted, and remaining TTL is calculated against the original receive deadline.
 
 The production hook interface exists to let an embedding process observe durable boundaries. WakeAmp itself uses no fault trigger, environment switch, hidden route, or network scanner. Controlled stops and corrupt tails used for author verification live outside this directory.
 

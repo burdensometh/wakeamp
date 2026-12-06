@@ -225,4 +225,19 @@ func (s *Service) Save() error {
 	defer s.mu.Unlock()
 	return s.store.SaveSnapshot(s.table, s.clock.Now())
 }
+
+// Compact writes a snapshot carrying the committed-batch ledger and rotates
+// the journal, so commit status stays answerable after the journal is gone.
+func (s *Service) Compact() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.store.Compact(s.table, s.clock.Now())
+}
+
+// BatchStatus reports whether a batch identifier has been committed.
+func (s *Service) BatchStatus(id string) state.BatchStatus {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.store.BatchStatus(id)
+}
 func (s *Service) StateDirectory() string { return s.store.Directory() }

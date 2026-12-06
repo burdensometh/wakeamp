@@ -38,9 +38,11 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /v1/observations", s.observation)
 	s.mux.HandleFunc("POST /v1/frames", s.frame)
 	s.mux.HandleFunc("POST /v1/batches", s.batch)
+	s.mux.HandleFunc("GET /v1/batches/{id}", s.batchStatus)
 	s.mux.HandleFunc("POST /v1/withdrawals", s.withdraw)
 	s.mux.HandleFunc("POST /v1/clock/advance", s.advance)
 	s.mux.HandleFunc("POST /v1/snapshot", s.snapshot)
+	s.mux.HandleFunc("POST /v1/compact", s.compact)
 	s.mux.HandleFunc("GET /v1/verify", s.verify)
 	s.mux.HandleFunc("GET /v1/audit", s.audit)
 }
@@ -186,6 +188,11 @@ func (s *Server) batch(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 201, response{OK: true, Generation: snap.Generation, Data: snap})
 }
 
+func (s *Server) batchStatus(w http.ResponseWriter, r *http.Request) {
+	status := s.service.BatchStatus(r.PathValue("id"))
+	writeJSON(w, 200, response{OK: true, Data: status})
+}
+
 type withdrawRequest struct {
 	Agent     string `json:"agent"`
 	LocalPort string `json:"local_port"`
@@ -229,6 +236,14 @@ func (s *Server) advance(w http.ResponseWriter, r *http.Request) {
 }
 func (s *Server) snapshot(w http.ResponseWriter, r *http.Request) {
 	if err := s.service.Save(); err != nil {
+		fail(w, 500, err)
+		return
+	}
+	view := s.service.View()
+	writeJSON(w, 200, response{OK: true, Generation: view.Generation, Data: map[string]string{"state_dir": s.service.StateDirectory()}})
+}
+func (s *Server) compact(w http.ResponseWriter, r *http.Request) {
+	if err := s.service.Compact(); err != nil {
 		fail(w, 500, err)
 		return
 	}
