@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 	"wakeamp/neighbor"
+	"wakeamp/packet"
 )
 
 type Store struct {
@@ -23,6 +24,45 @@ type Store struct {
 	snapshot string
 	hooks    Hooks
 	seen     map[string]string
+	// rotations receives every durable chassis-rotation declaration/revocation.
+	// It is applied only after the batch passes validation and is journaled, so a
+	// rotation can never diverge from the generation it was committed at.
+	rotations RotationApplier
+}
+
+// RotationApplier is the sink for durable chassis alias rotation events. The
+// topology registry implements it; the state package must not import topology,
+// so the contract is expressed in packet-level terms.
+type RotationApplier interface {
+	ApplyRotation(from, to packet.Identity, effectiveGeneration uint64, reason string)
+	RevokeRotation(from, to packet.Identity, atGeneration uint64, reason string)
+}
+
+func (s *Store) SetRotationApplier(applier RotationApplier) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.rotations = applier
+}
+
+// applyRotationEvent records a rotation event against the applier. The service
+// stamps a zero effective generation with the commit's table generation before
+// journaling, so replay after a restart applies each mapping at the identical
+// generation.
+func (s *Store) applyRotationEvent(e Event, resultGeneration uint64) {
+	if s.rotations == nil {
+		return
+	}
+	effective := e.EffectiveGeneration
+	if effective == 0 {
+		// Defensive fallback for journals written without an explicit generation.
+		effective = resultGeneration
+	}
+	switch e.Kind {
+	case ChassisRotation:
+		s.rotations.ApplyRotation(e.From, e.To, effective, e.Reason)
+	case ChassisRotationRevoke:
+		s.rotations.RevokeRotation(e.From, e.To, effective, e.Reason)
+	}
 }
 
 func Open(dir string, hooks Hooks) (*Store, error) {
@@ -67,12 +107,21 @@ func applyEvent(t *neighbor.Table, e Event) error {
 			return nil
 		}
 		return err
+	case ChassisRotation, ChassisRotationRevoke:
+		// Rotation events do not touch neighbor table state; they are applied to
+		// the rotation registry at the durable boundary, not inside the table.
+		return nil
 	default:
 		return fmt.Errorf("unknown event kind %q", e.Kind)
 	}
 }
 
 func applyBatch(base neighbor.Snapshot, b Batch) (neighbor.Snapshot, error) {
+	for _, e := range b.Events {
+		if err := validateRotationEvent(e); err != nil {
+			return neighbor.Snapshot{}, err
+		}
+	}
 	staged := neighbor.NewTable()
 	if err := staged.Restore(base); err != nil {
 		return neighbor.Snapshot{}, err
@@ -83,6 +132,25 @@ func applyBatch(base neighbor.Snapshot, b Batch) (neighbor.Snapshot, error) {
 		}
 	}
 	return staged.Snapshot(b.CommittedAt), nil
+}
+
+// validateRotationEvent checks the structural integrity of a chassis rotation
+// event. Cross-declaration overlap rules live in topology and are enforced by
+// the service before the batch is committed.
+func validateRotationEvent(e Event) error {
+	if e.Kind != ChassisRotation && e.Kind != ChassisRotationRevoke {
+		return nil
+	}
+	if err := e.From.Validate(); err != nil {
+		return fmt.Errorf("%s event: invalid from identity: %w", e.Kind, err)
+	}
+	if err := e.To.Validate(); err != nil {
+		return fmt.Errorf("%s event: invalid to identity: %w", e.Kind, err)
+	}
+	if e.From.Canonical() == e.To.Canonical() {
+		return fmt.Errorf("%s event: from and to must differ", e.Kind)
+	}
+	return nil
 }
 
 func (s *Store) Commit(t *neighbor.Table, b Batch) (neighbor.Snapshot, error) {
@@ -108,6 +176,13 @@ func (s *Store) Commit(t *neighbor.Table, b Batch) (neighbor.Snapshot, error) {
 	if previous, ok := s.seen[b.ID]; ok {
 		if previous != sum {
 			return neighbor.Snapshot{}, fmt.Errorf("batch %s reused with different content", b.ID)
+		}
+		// A rotation-only batch leaves the neighbor table unchanged but must
+		// still be applied to the rotation registry when replayed in-process.
+		for _, e := range b.Events {
+			if e.Kind == ChassisRotation || e.Kind == ChassisRotationRevoke {
+				s.applyRotationEvent(e, next.Generation)
+			}
 		}
 		return base, nil
 	}
@@ -141,6 +216,11 @@ func (s *Store) Commit(t *neighbor.Table, b Batch) (neighbor.Snapshot, error) {
 	}
 	if err := t.Restore(next); err != nil {
 		return neighbor.Snapshot{}, err
+	}
+	for _, e := range b.Events {
+		if e.Kind == ChassisRotation || e.Kind == ChassisRotationRevoke {
+			s.applyRotationEvent(e, next.Generation)
+		}
 	}
 	s.seen[b.ID] = sum
 	return next, nil
@@ -233,6 +313,13 @@ func (s *Store) Recover(t *neighbor.Table, at time.Time) (Recovery, error) {
 		}
 		if err := t.Restore(next); err != nil {
 			return receipt, err
+		}
+		// Replay durable rotation declarations so the registry ends in the same
+		// state as before the restart, each bound to its journaled generation.
+		for _, e := range env.Batch.Events {
+			if e.Kind == ChassisRotation || e.Kind == ChassisRotationRevoke {
+				s.applyRotationEvent(e, next.Generation)
+			}
 		}
 		s.seen[env.Batch.ID] = sum
 		receipt.BatchesApplied++

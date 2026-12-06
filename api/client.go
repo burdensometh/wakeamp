@@ -218,3 +218,44 @@ func (c *Client) Explain(ctx context.Context, id string) (topology.Explanation, 
 	}
 	return explanation, nil
 }
+
+// DeclareChassisRotation journals a generation-gated chassis alias rotation. A
+// zero effective generation means "take effect at the current generation".
+func (c *Client) DeclareChassisRotation(ctx context.Context, rotation topology.ChassisRotation) ([]topology.ChassisRotation, error) {
+	var envelope response
+	if err := c.do(ctx, http.MethodPost, "/v1/chassis-rotations", rotation, &envelope); err != nil {
+		return nil, err
+	}
+	var rotations []topology.ChassisRotation
+	if err := dataInto(envelope, &rotations); err != nil {
+		return nil, err
+	}
+	return rotations, nil
+}
+
+// RevokeChassisRotation stops an existing from->to alias mapping from applying
+// to future generations without rewriting historical evidence.
+func (c *Client) RevokeChassisRotation(ctx context.Context, from, to packet.Identity, reason string) ([]topology.ChassisRotation, error) {
+	input := map[string]any{"from": from, "to": to, "reason": reason}
+	var envelope response
+	if err := c.do(ctx, http.MethodPost, "/v1/chassis-rotations/revoke", input, &envelope); err != nil {
+		return nil, err
+	}
+	var rotations []topology.ChassisRotation
+	if err := dataInto(envelope, &rotations); err != nil {
+		return nil, err
+	}
+	return rotations, nil
+}
+
+func (c *Client) ChassisRotations(ctx context.Context) ([]topology.ChassisRotation, error) {
+	var envelope response
+	if err := c.do(ctx, http.MethodGet, "/v1/chassis-rotations", nil, &envelope); err != nil {
+		return nil, err
+	}
+	var rotations []topology.ChassisRotation
+	if err := dataInto(envelope, &rotations); err != nil {
+		return nil, err
+	}
+	return rotations, nil
+}

@@ -11,12 +11,16 @@ import (
 )
 
 // ColdReconcile deliberately does not call topology.Reconcile. It is slower
-// and straightforward, which makes it suitable as an independent reference.
+// and straightforward, which makes it suitable as an independent reference. It
+// applies the same generation-gated chassis alias rotations through the shared
+// resolver type rather than re-deriving the mapping rules itself.
 func ColdReconcile(s neighbor.Snapshot, inventory topology.Inventory) topology.View {
 	type arc struct {
-		local, remote topology.Endpoint
-		entry         neighbor.Entry
+		local, remote       topology.Endpoint
+		rawLocal, rawRemote topology.Endpoint
+		entry               neighbor.Entry
 	}
+	resolver := topology.NewChassisResolver(inventory, s.Generation)
 	arcs := []arc{}
 	unknown := map[string]struct{}{}
 	for _, e := range s.Entries {
@@ -28,7 +32,11 @@ func ColdReconcile(s neighbor.Snapshot, inventory topology.Inventory) topology.V
 			unknown[e.Observation.Agent] = struct{}{}
 			continue
 		}
-		arcs = append(arcs, arc{local: topology.Endpoint{Chassis: a.Chassis.Canonical(), Port: a.CanonicalLocalPort(e.Observation.LocalPort), Agent: e.Observation.Agent}, remote: topology.Endpoint{Chassis: e.Observation.Chassis.Canonical(), Port: strings.ToLower(strings.TrimSpace(e.Observation.Port.Value))}, entry: e})
+		rawLocal := topology.Endpoint{Chassis: a.Chassis.Canonical(), Port: a.CanonicalLocalPort(e.Observation.LocalPort), Agent: e.Observation.Agent}
+		rawRemote := topology.Endpoint{Chassis: e.Observation.Chassis.Canonical(), Port: strings.ToLower(strings.TrimSpace(e.Observation.Port.Value))}
+		local := topology.Endpoint{Chassis: resolver.Resolve(a.Chassis), Port: rawLocal.Port, Agent: e.Observation.Agent}
+		remote := topology.Endpoint{Chassis: resolver.Resolve(e.Observation.Chassis), Port: rawRemote.Port}
+		arcs = append(arcs, arc{local: local, remote: remote, rawLocal: rawLocal, rawRemote: rawRemote, entry: e})
 	}
 	view := topology.View{Generation: s.Generation, At: s.At}
 	for a := range unknown {
@@ -66,6 +74,7 @@ func ColdReconcile(s neighbor.Snapshot, inventory topology.Inventory) topology.V
 		link := topology.Link{ID: "lnk-" + hex.EncodeToString(sum[:8]), A: left, B: right, State: topology.SingleSided, Confidence: 45, Generation: s.Generation}
 		reverse := false
 		aggs := map[string]struct{}{}
+		aliasSplitBrain := false
 		for _, g := range group {
 			if g.local.Key() == a.remote.Key() && g.remote.Key() == a.local.Key() {
 				reverse = true
@@ -73,7 +82,15 @@ func ColdReconcile(s neighbor.Snapshot, inventory topology.Inventory) topology.V
 			if g.entry.Observation.AggregationID != "" {
 				aggs[g.entry.Observation.AggregationID] = struct{}{}
 			}
-			link.Evidence = append(link.Evidence, topology.Evidence{Source: g.entry.Key(), Local: g.local, Remote: g.remote, Sequence: g.entry.Observation.Sequence, ObservedAt: g.entry.Observation.ReceivedAt, Deadline: g.entry.Deadline, AggregationID: g.entry.Observation.AggregationID, FrameDigest: g.entry.Observation.FrameDigest})
+			if targets, conflicted := resolver.SplitBrain(g.rawRemote.Chassis); conflicted && len(targets) > 1 {
+				aliasSplitBrain = true
+			}
+			// Evidence keeps the raw observed identities; the physical projection
+			// is always attached so explain/audit use the link endpoint namespace.
+			localPhysical := g.local
+			remotePhysical := g.remote
+			ev := topology.Evidence{Source: g.entry.Key(), Local: g.rawLocal, Remote: g.rawRemote, Sequence: g.entry.Observation.Sequence, ObservedAt: g.entry.Observation.ReceivedAt, Deadline: g.entry.Deadline, AggregationID: g.entry.Observation.AggregationID, FrameDigest: g.entry.Observation.FrameDigest, LocalPhysical: &localPhysical, RemotePhysical: &remotePhysical}
+			link.Evidence = append(link.Evidence, ev)
 		}
 		if reverse {
 			link.State = topology.Bilateral
@@ -85,6 +102,11 @@ func ColdReconcile(s neighbor.Snapshot, inventory topology.Inventory) topology.V
 			link.State = topology.Conflicted
 			link.Confidence = 20
 			link.Reasons = append(link.Reasons, "endpoint-observed-from-multiple-ports")
+		}
+		if aliasSplitBrain {
+			link.State = topology.Conflicted
+			link.Confidence = 15
+			link.Reasons = append(link.Reasons, topology.ReasonChassisAliasConflict)
 		}
 		if len(aggs) == 1 {
 			for x := range aggs {

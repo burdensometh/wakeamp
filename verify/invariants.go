@@ -78,7 +78,8 @@ func Audit(snapshot neighbor.Snapshot, view topology.View, inventory topology.In
 			if evidence.Sequence != entry.Observation.Sequence {
 				report.add("evidence-sequence-mismatch", link.ID, evidence.Source, "error")
 			}
-			directions[evidence.Local.Key()+"->"+evidence.Remote.Key()] = struct{}{}
+			localKey, remoteKey := evidence.DirectionKey()
+			directions[localKey+"->"+remoteKey] = struct{}{}
 		}
 		if link.State == topology.Bilateral {
 			forward := link.A.Key() + "->" + link.B.Key()

@@ -26,7 +26,10 @@ const (
 )
 
 type Evidence struct {
-	Source        string    `json:"source"`
+	Source string `json:"source"`
+	// Local and Remote are exactly what the observer reported, including any
+	// pre-rotation chassis label. They are never rewritten, which keeps the
+	// evidence trail faithful to the captured frame.
 	Local         Endpoint  `json:"local"`
 	Remote        Endpoint  `json:"remote"`
 	Sequence      uint64    `json:"sequence"`
@@ -34,6 +37,21 @@ type Evidence struct {
 	Deadline      time.Time `json:"deadline"`
 	AggregationID string    `json:"aggregation_id,omitempty"`
 	FrameDigest   string    `json:"frame_digest,omitempty"`
+	// LocalPhysical and RemotePhysical, when present, are the endpoints after
+	// generation-gated chassis alias resolution. The link itself is drawn on the
+	// physical identities; the raw fields above remain the source of record.
+	LocalPhysical  *Endpoint `json:"local_physical,omitempty"`
+	RemotePhysical *Endpoint `json:"remote_physical,omitempty"`
+}
+
+// DirectionKey returns the local->remote endpoint key in the same namespace as
+// the link's endpoints: the resolved physical identity when alias resolution
+// ran, otherwise the raw observed identity.
+func (e Evidence) DirectionKey() (local, remote string) {
+	if e.LocalPhysical != nil && e.RemotePhysical != nil {
+		return e.LocalPhysical.Key(), e.RemotePhysical.Key()
+	}
+	return e.Local.Key(), e.Remote.Key()
 }
 
 type Link struct {
@@ -57,6 +75,11 @@ type View struct {
 
 type Inventory struct {
 	Agents map[string]Agent `json:"agents"`
+	// ChassisRotations records management-label changes for a physical chassis
+	// that did not move. Each declaration is generation-gated, so historical
+	// evidence keeps its raw observed identity while new observations are
+	// attributed to the stable physical chassis.
+	ChassisRotations []ChassisRotation `json:"chassis_rotations,omitempty"`
 }
 type Agent struct {
 	Chassis     packet.Identity     `json:"chassis"`

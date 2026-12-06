@@ -13,6 +13,7 @@ import (
 	"wakeamp"
 	"wakeamp/packet"
 	"wakeamp/state"
+	"wakeamp/topology"
 )
 
 type Server struct {
@@ -39,6 +40,9 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /v1/frames", s.frame)
 	s.mux.HandleFunc("POST /v1/batches", s.batch)
 	s.mux.HandleFunc("POST /v1/withdrawals", s.withdraw)
+	s.mux.HandleFunc("POST /v1/chassis-rotations", s.declareChassisRotation)
+	s.mux.HandleFunc("POST /v1/chassis-rotations/revoke", s.revokeChassisRotation)
+	s.mux.HandleFunc("GET /v1/chassis-rotations", s.listChassisRotations)
 	s.mux.HandleFunc("POST /v1/clock/advance", s.advance)
 	s.mux.HandleFunc("POST /v1/snapshot", s.snapshot)
 	s.mux.HandleFunc("GET /v1/verify", s.verify)
@@ -204,6 +208,46 @@ func (s *Server) withdraw(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, response{OK: true, Generation: snap.Generation, Data: snap})
+}
+
+type chassisRotationRequest struct {
+	From                packet.Identity `json:"from"`
+	To                  packet.Identity `json:"to"`
+	EffectiveGeneration uint64          `json:"effective_generation,omitempty"`
+	Reason              string          `json:"reason,omitempty"`
+}
+
+func (s *Server) declareChassisRotation(w http.ResponseWriter, r *http.Request) {
+	var in chassisRotationRequest
+	if !decode(w, r, s.maxBody, &in) {
+		return
+	}
+	rot := topology.ChassisRotation{From: in.From, To: in.To, EffectiveGeneration: in.EffectiveGeneration, Reason: in.Reason}
+	snap, err := s.service.DeclareChassisRotation(rot)
+	if err != nil {
+		fail(w, 422, err)
+		return
+	}
+	writeJSON(w, 201, response{OK: true, Generation: snap.Generation, Data: s.service.ChassisRotations()})
+}
+
+func (s *Server) revokeChassisRotation(w http.ResponseWriter, r *http.Request) {
+	var in chassisRotationRequest
+	if !decode(w, r, s.maxBody, &in) {
+		return
+	}
+	snap, err := s.service.RevokeChassisRotation(in.From, in.To, in.Reason)
+	if err != nil {
+		fail(w, 422, err)
+		return
+	}
+	writeJSON(w, 200, response{OK: true, Generation: snap.Generation, Data: s.service.ChassisRotations()})
+}
+
+func (s *Server) listChassisRotations(w http.ResponseWriter, r *http.Request) {
+	rotations := s.service.ChassisRotations()
+	view := s.service.View()
+	writeJSON(w, 200, response{OK: true, Generation: view.Generation, Data: rotations})
 }
 
 type advanceRequest struct {

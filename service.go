@@ -20,7 +20,11 @@ type Service struct {
 	manual    *expiry.ManualClock
 	table     *neighbor.Table
 	scheduler *expiry.Scheduler
+	// inventory is the static configured baseline (agents plus any config-declared
+	// rotations). The registry holds the live rotation set including journaled
+	// declarations and revocations; currentInventory merges the two.
 	inventory topology.Inventory
+	registry  *topology.ChassisRegistry
 	store     *state.Store
 	views     map[uint64]topology.View
 	viewOrder []uint64
@@ -45,16 +49,29 @@ func New(opts Options) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
-	svc := &Service{clock: opts.Clock, table: neighbor.NewTable(), scheduler: expiry.NewScheduler(), inventory: opts.Inventory, store: st, views: map[uint64]topology.View{}, maxViews: 128}
+	registry := topology.NewChassisRegistry(opts.Inventory.ChassisRotations)
+	// Attach the registry before recovery so rotation events replayed from the
+	// journal land in the same place as freshly committed ones.
+	st.SetRotationApplier(registry)
+	svc := &Service{clock: opts.Clock, table: neighbor.NewTable(), scheduler: expiry.NewScheduler(), inventory: opts.Inventory, registry: registry, store: st, views: map[uint64]topology.View{}, maxViews: 128}
 	if m, ok := opts.Clock.(*expiry.ManualClock); ok {
 		svc.manual = m
 	}
 	if _, err := st.Recover(svc.table, opts.Clock.Now()); err != nil {
 		return nil, err
 	}
+	if err := registry.Validate(opts.Inventory.Agents); err != nil {
+		return nil, err
+	}
 	svc.rebuildSchedule()
 	svc.rememberView()
 	return svc, nil
+}
+
+// currentInventory pairs the static agents with the live rotation declarations.
+// Callers must hold s.mu (or be in a constructor before the service is shared).
+func (s *Service) currentInventory() topology.Inventory {
+	return s.registry.Inventory(s.inventory.Agents)
 }
 
 func (s *Service) rebuildSchedule() {
@@ -67,7 +84,7 @@ func (s *Service) rebuildSchedule() {
 }
 func (s *Service) rememberView() topology.View {
 	snap := s.table.Snapshot(s.clock.Now())
-	view := topology.Reconcile(snap, s.inventory)
+	view := topology.Reconcile(snap, s.currentInventory())
 	s.views[view.Generation] = view
 	s.viewOrder = append(s.viewOrder, view.Generation)
 	if len(s.viewOrder) > s.maxViews {
@@ -126,6 +143,10 @@ func shortDigest(v string) string {
 func (s *Service) CommitBatch(id string, events []state.Event) (neighbor.Snapshot, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.commitBatchLocked(id, events)
+}
+
+func (s *Service) commitBatchLocked(id string, events []state.Event) (neighbor.Snapshot, error) {
 	snap, err := s.store.Commit(s.table, state.Batch{ID: id, Events: events, CommittedAt: s.clock.Now()})
 	if err != nil {
 		return neighbor.Snapshot{}, err
@@ -133,6 +154,77 @@ func (s *Service) CommitBatch(id string, events []state.Event) (neighbor.Snapsho
 	s.rebuildSchedule()
 	s.rememberView()
 	return snap, nil
+}
+
+// DeclareChassisRotation journals a generation-gated chassis alias rotation and
+// applies it to the live registry. A zero effectiveGeneration takes effect at
+// the current neighbor generation. The combined declaration set is validated
+// before anything is journaled, so an invalid rotation never becomes durable.
+func (s *Service) DeclareChassisRotation(rot topology.ChassisRotation) (neighbor.Snapshot, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if rot.EffectiveGeneration == 0 {
+		rot.EffectiveGeneration = s.table.Generation()
+	}
+	candidate := s.currentInventory()
+	candidate.ChassisRotations = append(append([]topology.ChassisRotation(nil), candidate.ChassisRotations...), rot)
+	if err := topology.ValidateSnapshotInventory(candidate); err != nil {
+		return neighbor.Snapshot{}, err
+	}
+	event := state.Event{
+		Kind:                state.ChassisRotation,
+		From:                rot.From,
+		To:                  rot.To,
+		EffectiveGeneration: rot.EffectiveGeneration,
+		Reason:              rot.Reason,
+		At:                  s.clock.Now(),
+	}
+	return s.commitBatchLocked(fmt.Sprintf("rotation-%s-%s-%d", rot.From.Canonical(), rot.To.Canonical(), rot.EffectiveGeneration), []state.Event{event})
+}
+
+// RevokeChassisRotation journals the revocation of an existing from->to alias
+// mapping. Revocation only stops future application of the mapping; historical
+// evidence and pre-revocation views are left untouched.
+func (s *Service) RevokeChassisRotation(from, to packet.Identity, reason string) (neighbor.Snapshot, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	pair := from.Canonical() + "->" + to.Canonical()
+	active := false
+	for _, rot := range s.registry.Rotations() {
+		if rot.From.Canonical() == from.Canonical() && rot.To.Canonical() == to.Canonical() && rot.RevokedAtGeneration == 0 {
+			active = true
+			break
+		}
+	}
+	if !active {
+		return neighbor.Snapshot{}, fmt.Errorf("no active chassis rotation for %s", pair)
+	}
+	atGeneration := s.table.Generation()
+	event := state.Event{
+		Kind:                state.ChassisRotationRevoke,
+		From:                from,
+		To:                  to,
+		EffectiveGeneration: atGeneration,
+		Reason:              reason,
+		At:                  s.clock.Now(),
+	}
+	return s.commitBatchLocked(fmt.Sprintf("rotation-revoke-%s-%d", pair, atGeneration), []state.Event{event})
+}
+
+// ChassisRotations returns the live chassis alias rotation declarations.
+func (s *Service) ChassisRotations() []topology.ChassisRotation {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.registry.Rotations()
+}
+
+// ChassisRotationsInventory returns the full generation-agnostic inventory
+// (agents plus live rotation declarations) so callers can build their own
+// generation-bound resolver for historical analysis.
+func (s *Service) ChassisRotationsInventory() topology.Inventory {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.currentInventory()
 }
 
 func (s *Service) Withdraw(agent, port, reason string, sequence uint64) (neighbor.Snapshot, error) {
@@ -164,7 +256,7 @@ func (s *Service) Snapshot() neighbor.Snapshot {
 func (s *Service) View() topology.View {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return topology.Reconcile(s.table.Snapshot(s.clock.Now()), s.inventory)
+	return topology.Reconcile(s.table.Snapshot(s.clock.Now()), s.currentInventory())
 }
 func (s *Service) ViewAt(g uint64) (topology.View, bool) {
 	s.mu.RLock()
@@ -179,14 +271,15 @@ func (s *Service) Diff(from uint64) ([]topology.LinkChange, error) {
 	if !ok {
 		return nil, fmt.Errorf("generation %d not retained", from)
 	}
-	current := topology.Reconcile(s.table.Snapshot(s.clock.Now()), s.inventory)
+	current := topology.Reconcile(s.table.Snapshot(s.clock.Now()), s.currentInventory())
 	return topology.Diff(old, current), nil
 }
 func (s *Service) Verify() error {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	snap := s.table.Snapshot(s.clock.Now())
-	return verify.Check(snap, topology.Reconcile(snap, s.inventory), s.inventory)
+	inv := s.currentInventory()
+	return verify.Check(snap, topology.Reconcile(snap, inv), inv)
 }
 
 type Statistics struct {
@@ -198,7 +291,7 @@ func (s *Service) Statistics() Statistics {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	snapshot := s.table.Snapshot(s.clock.Now())
-	view := topology.Reconcile(snapshot, s.inventory)
+	view := topology.Reconcile(snapshot, s.currentInventory())
 	return Statistics{
 		Neighbors: snapshot.Statistics(),
 		Topology:  view.Statistics(),
@@ -208,7 +301,7 @@ func (s *Service) Statistics() Statistics {
 func (s *Service) ExplainLink(id string) (topology.Explanation, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	view := topology.Reconcile(s.table.Snapshot(s.clock.Now()), s.inventory)
+	view := topology.Reconcile(s.table.Snapshot(s.clock.Now()), s.currentInventory())
 	return view.Explain(id)
 }
 
@@ -216,8 +309,9 @@ func (s *Service) Audit() verify.Report {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	snapshot := s.table.Snapshot(s.clock.Now())
-	view := topology.Reconcile(snapshot, s.inventory)
-	return verify.Audit(snapshot, view, s.inventory)
+	inv := s.currentInventory()
+	view := topology.Reconcile(snapshot, inv)
+	return verify.Audit(snapshot, view, inv)
 }
 
 func (s *Service) Save() error {

@@ -11,5 +11,5 @@ func ValidateSnapshotInventory(i Inventory) error {
 			return fmt.Errorf("agent %s: %w", name, err)
 		}
 	}
-	return nil
+	return validateChassisRotations(i)
 }

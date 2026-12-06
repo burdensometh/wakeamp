@@ -10,8 +10,13 @@ import (
 )
 
 type directed struct {
-	local       Endpoint
-	remote      Endpoint
+	local  Endpoint
+	remote Endpoint
+	// rawLocal and rawRemote keep the un-rotated identities observed in the
+	// frames. Link endpoints are projected onto physical chassis identities while
+	// evidence remains faithful to what was actually reported.
+	rawLocal    Endpoint
+	rawRemote   Endpoint
 	entry       neighbor.Entry
 	aggregation string
 }
@@ -33,13 +38,33 @@ func canonicalPair(a, b Endpoint) (Endpoint, Endpoint) {
 }
 
 func evidenceOf(d directed) Evidence {
-	return Evidence{Source: d.entry.Key(), Local: d.local, Remote: d.remote, Sequence: d.entry.Observation.Sequence, ObservedAt: d.entry.Observation.ReceivedAt, Deadline: d.entry.Deadline, AggregationID: d.aggregation, FrameDigest: d.entry.Observation.FrameDigest}
+	// Physical projections are always attached so explain and audit reason in
+	// the link's endpoint namespace even when only one side is rotated. The raw
+	// Local/Remote fields remain the source-of-record observation.
+	localPhysical := d.local
+	remotePhysical := d.remote
+	return Evidence{
+		Source:         d.entry.Key(),
+		Local:          d.rawLocal,
+		Remote:         d.rawRemote,
+		Sequence:       d.entry.Observation.Sequence,
+		ObservedAt:     d.entry.Observation.ReceivedAt,
+		Deadline:       d.entry.Deadline,
+		AggregationID:  d.aggregation,
+		FrameDigest:    d.entry.Observation.FrameDigest,
+		LocalPhysical:  &localPhysical,
+		RemotePhysical: &remotePhysical,
+	}
 }
 
 // Reconcile is the online projection. It never mutates neighbor state, so a
-// caller can bind the result to exactly one table generation.
+// caller can bind the result to exactly one table generation. Chassis alias
+// rotations are resolved against this snapshot's generation: declarations that
+// take effect later are not applied, which keeps historical views stable across
+// restarts.
 func Reconcile(snapshot neighbor.Snapshot, inventory Inventory) View {
 	view := View{Generation: snapshot.Generation, At: snapshot.At}
+	resolver := newChassisResolver(inventory, snapshot.Generation)
 	unknown := map[string]struct{}{}
 	directions := []directed{}
 	for _, entry := range snapshot.ActiveEntries() {
@@ -49,9 +74,13 @@ func Reconcile(snapshot neighbor.Snapshot, inventory Inventory) View {
 			unknown[o.Agent] = struct{}{}
 			continue
 		}
-		local := Endpoint{Chassis: agent.Chassis.Canonical(), Port: agent.CanonicalLocalPort(o.LocalPort), Agent: o.Agent}
-		remote := Endpoint{Chassis: o.Chassis.Canonical(), Port: packetPort(o.Port.Value)}
-		directions = append(directions, directed{local: local, remote: remote, entry: entry, aggregation: o.AggregationID})
+		rawLocal := Endpoint{Chassis: agent.Chassis.Canonical(), Port: agent.CanonicalLocalPort(o.LocalPort), Agent: o.Agent}
+		rawRemote := Endpoint{Chassis: o.Chassis.Canonical(), Port: packetPort(o.Port.Value)}
+		// Project both endpoints onto the physical chassis identities in force at
+		// this generation. The agent label stays on the local endpoint.
+		local := Endpoint{Chassis: resolver.resolve(agent.Chassis), Port: rawLocal.Port, Agent: o.Agent}
+		remote := Endpoint{Chassis: resolver.resolve(o.Chassis), Port: rawRemote.Port}
+		directions = append(directions, directed{local: local, remote: remote, rawLocal: rawLocal, rawRemote: rawRemote, entry: entry, aggregation: o.AggregationID})
 	}
 	for a := range unknown {
 		view.UnknownAgents = append(view.UnknownAgents, a)
@@ -73,10 +102,17 @@ func Reconcile(snapshot neighbor.Snapshot, inventory Inventory) View {
 		reciprocal := false
 		aggs := map[string]struct{}{}
 		reasons := map[string]struct{}{}
+		aliasSplitBrain := false
 		for _, row := range rows {
 			link.Evidence = append(link.Evidence, evidenceOf(row))
 			if row.aggregation != "" {
 				aggs[row.aggregation] = struct{}{}
+			}
+			// A raw chassis label that the inventory currently maps to more than
+			// one physical chassis means one old identity points at two live
+			// devices; that must surface as a conflict, not a silent merge.
+			if targets, conflicted := resolver.splitBrain(row.rawRemote.Chassis); conflicted && len(targets) > 1 {
+				aliasSplitBrain = true
 			}
 			for _, other := range rows {
 				if row.local.Key() == other.remote.Key() && row.remote.Key() == other.local.Key() {
@@ -94,6 +130,11 @@ func Reconcile(snapshot neighbor.Snapshot, inventory Inventory) View {
 			link.State = Conflicted
 			link.Confidence = 20
 			reasons["endpoint-observed-from-multiple-ports"] = struct{}{}
+		}
+		if aliasSplitBrain {
+			link.State = Conflicted
+			link.Confidence = 15
+			reasons[reasonChassisAliasConflict] = struct{}{}
 		}
 		if len(aggs) == 1 {
 			for a := range aggs {

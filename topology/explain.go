@@ -33,10 +33,11 @@ func Explain(link Link) Explanation {
 				evidence.Deadline.UTC().Format("2006-01-02T15:04:05.000000000Z"),
 			),
 		)
-		if evidence.Local.Key() == link.A.Key() && evidence.Remote.Key() == link.B.Key() {
+		local, remote := evidence.DirectionKey()
+		if local == link.A.Key() && remote == link.B.Key() {
 			forward = true
 		}
-		if evidence.Local.Key() == link.B.Key() && evidence.Remote.Key() == link.A.Key() {
+		if local == link.B.Key() && remote == link.A.Key() {
 			reverse = true
 		}
 	}

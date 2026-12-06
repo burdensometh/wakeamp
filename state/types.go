@@ -8,18 +8,29 @@ import (
 type EventKind string
 
 const (
-	Observe  EventKind = "observe"
-	Withdraw EventKind = "withdraw"
+	Observe               EventKind = "observe"
+	Withdraw              EventKind = "withdraw"
+	ChassisRotation       EventKind = "chassis-rotation"
+	ChassisRotationRevoke EventKind = "chassis-rotation-revoke"
 )
 
 type Event struct {
-	Kind        EventKind           `json:"kind"`
+	Kind EventKind `json:"kind"`
+	// Observe payload.
 	Observation *packet.Observation `json:"observation,omitempty"`
-	Agent       string              `json:"agent,omitempty"`
-	LocalPort   string              `json:"local_port,omitempty"`
-	Sequence    uint64              `json:"sequence,omitempty"`
-	Reason      string              `json:"reason,omitempty"`
-	At          time.Time           `json:"at"`
+	// Withdraw payload.
+	Agent     string `json:"agent,omitempty"`
+	LocalPort string `json:"local_port,omitempty"`
+	Sequence  uint64 `json:"sequence,omitempty"`
+	// ChassisRotation / ChassisRotationRevoke payload. From is the old label, To
+	// is the stable physical chassis. EffectiveGeneration is stamped by the store
+	// when the caller leaves it zero, so a journaled event always carries the
+	// concrete generation at which it takes effect.
+	From                packet.Identity `json:"from,omitempty"`
+	To                  packet.Identity `json:"to,omitempty"`
+	EffectiveGeneration uint64          `json:"effective_generation,omitempty"`
+	Reason              string          `json:"reason,omitempty"`
+	At                  time.Time       `json:"at"`
 }
 
 type Batch struct {
