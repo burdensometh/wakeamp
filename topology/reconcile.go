@@ -42,15 +42,17 @@ func Reconcile(snapshot neighbor.Snapshot, inventory Inventory) View {
 	view := View{Generation: snapshot.Generation, At: snapshot.At}
 	unknown := map[string]struct{}{}
 	directions := []directed{}
-	for _, entry := range snapshot.ActiveEntries() {
+	active := snapshot.ActiveEntries()
+	bindings := resolvePortBindings(active, inventory)
+	for _, entry := range active {
 		o := entry.Observation
 		agent, ok := inventory.Agent(o.Agent)
 		if !ok {
 			unknown[o.Agent] = struct{}{}
 			continue
 		}
-		local := Endpoint{Chassis: agent.Chassis.Canonical(), Port: agent.CanonicalLocalPort(o.LocalPort), Agent: o.Agent}
-		remote := Endpoint{Chassis: o.Chassis.Canonical(), Port: packetPort(o.Port.Value)}
+		local := NewLocalEndpoint(o.Agent, agent, o.LocalPort, bindings)
+		remote := NewRemoteEndpoint(o)
 		directions = append(directions, directed{local: local, remote: remote, entry: entry, aggregation: o.AggregationID})
 	}
 	for a := range unknown {
@@ -149,9 +151,23 @@ type LinkChange struct {
 	Kind   string `json:"kind"`
 	Before *Link  `json:"before,omitempty"`
 	After  *Link  `json:"after,omitempty"`
+	// Migration is set when this change bridges a legacy text-only link id to
+	// its subtype-qualified new identity. It keeps migration-time diffs
+	// continuous instead of presenting the same physical link as removed+added.
+	Migration *LinkMigration `json:"migration,omitempty"`
 }
 
-func Diff(before, after View) []LinkChange {
+// LinkMigration records the identity mapping that gave rise to a continuity
+// change. Status is Mapped when evidence uniquely supports the new identity
+// and PendingConfirmation when the old record cannot be resolved.
+type LinkMigration struct {
+	LegacyID string   `json:"legacy_id"`
+	NewID    string   `json:"new_id"`
+	Status   string   `json:"status"`
+	Evidence []string `json:"evidence,omitempty"`
+}
+
+func diffMaps(before, after View) (map[string]Link, map[string]Link) {
 	old := map[string]Link{}
 	next := map[string]Link{}
 	for _, l := range before.Links {
@@ -160,6 +176,12 @@ func Diff(before, after View) []LinkChange {
 	for _, l := range after.Links {
 		next[l.ID] = l
 	}
+	return old, next
+}
+
+// Diff compares two views strictly by link id.
+func Diff(before, after View) []LinkChange {
+	old, next := diffMaps(before, after)
 	ids := map[string]struct{}{}
 	for id := range old {
 		ids[id] = struct{}{}
@@ -183,10 +205,72 @@ func Diff(before, after View) []LinkChange {
 		case !bok:
 			aa := a
 			out = append(out, LinkChange{Kind: "removed", Before: &aa})
-		case a.State != b.State || a.Confidence != b.Confidence || a.AggregationID != b.AggregationID || len(a.Evidence) != len(b.Evidence):
+		case linksDiffer(a, b):
 			aa, bb := a, b
 			out = append(out, LinkChange{Kind: "changed", Before: &aa, After: &bb})
 		}
 	}
 	return out
+}
+
+func linksDiffer(a, b Link) bool {
+	return a.State != b.State || a.Confidence != b.Confidence || a.AggregationID != b.AggregationID || len(a.Evidence) != len(b.Evidence)
+}
+
+// DiffWithAliases compares views while treating aliases[legacyID] = newID as
+// the same physical link across an identity migration. A mapped pair is emitted
+// as a single "changed" continuity entry (annotated with the mapping) rather
+// than a removed plus added pair. Aliases must be evidence-backed; ambiguous
+// legacy ids should be left out of the alias map and reported as pending.
+func DiffWithAliases(before, after View, aliases map[string]string) []LinkChange {
+	_, next := diffMaps(before, after)
+	consumedNew := map[string]struct{}{}
+	out := []LinkChange{}
+	for _, oldLink := range before.Links {
+		newID, aliased := aliases[oldLink.ID]
+		if !aliased {
+			aa := oldLink
+			out = append(out, LinkChange{Kind: "removed", Before: &aa})
+			continue
+		}
+		newLink, ok := next[newID]
+		if !ok {
+			// The alias target disappeared; report the legacy link as removed.
+			aa := oldLink
+			out = append(out, LinkChange{Kind: "removed", Before: &aa})
+			continue
+		}
+		consumedNew[newID] = struct{}{}
+		aa, bb := oldLink, newLink
+		change := LinkChange{Kind: "changed", Before: &aa, After: &bb, Migration: &LinkMigration{
+			LegacyID: oldLink.ID, NewID: newID, Status: MigrationMapped,
+		}}
+		out = append(out, change)
+	}
+	for _, newLink := range after.Links {
+		if _, consumed := consumedNew[newLink.ID]; consumed {
+			continue
+		}
+		bb := newLink
+		out = append(out, LinkChange{Kind: "added", After: &bb})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		ki := changeSortKey(out[i])
+		kj := changeSortKey(out[j])
+		if ki != kj {
+			return ki < kj
+		}
+		return out[i].Kind < out[j].Kind
+	})
+	return out
+}
+
+func changeSortKey(c LinkChange) string {
+	if c.After != nil {
+		return c.After.ID
+	}
+	if c.Before != nil {
+		return c.Before.ID
+	}
+	return ""
 }

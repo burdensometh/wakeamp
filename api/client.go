@@ -218,3 +218,27 @@ func (c *Client) Explain(ctx context.Context, id string) (topology.Explanation, 
 	}
 	return explanation, nil
 }
+
+func (c *Client) MigrateLegacy(ctx context.Context, path string) (topology.LegacyMigration, error) {
+	var envelope response
+	if err := c.do(ctx, http.MethodPost, "/v1/migrations/legacy", migrationRequest{Path: path}, &envelope); err != nil {
+		return topology.LegacyMigration{}, err
+	}
+	var report topology.LegacyMigration
+	if err := dataInto(envelope, &report); err != nil {
+		return topology.LegacyMigration{}, err
+	}
+	return report, nil
+}
+
+func (c *Client) LastMigration(ctx context.Context) (topology.LegacyMigration, error) {
+	var envelope response
+	if err := c.do(ctx, http.MethodGet, "/v1/migrations", nil, &envelope); err != nil {
+		return topology.LegacyMigration{}, err
+	}
+	var report topology.LegacyMigration
+	if err := dataInto(envelope, &report); err != nil {
+		return topology.LegacyMigration{}, err
+	}
+	return report, nil
+}

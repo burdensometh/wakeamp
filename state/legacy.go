@@ -7,6 +7,7 @@ import (
 	"time"
 	"wakeamp/neighbor"
 	"wakeamp/packet"
+	"wakeamp/topology"
 )
 
 type LegacyV1 struct {
@@ -15,42 +16,109 @@ type LegacyV1 struct {
 	SavedAt      int64           `json:"saved_at"`
 }
 
-// ImportV1 consumes only the confirmed prefix. Remaining rows are preserved as
-// unconfirmed history by the caller and never become live state.
-func ImportV1(path string, t *neighbor.Table, restoreAt time.Time) (int, error) {
+// LoadLegacyV1 reads a v1 snapshot document and decodes its text-only rows.
+// Missing LLDP subtypes stay zero on the returned records; callers resolve
+// them with topology.ResolveLegacyRecords before admitting anything.
+func LoadLegacyV1(path string) (*LegacyV1, []packet.LegacyRecord, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return 0, err
+		return nil, nil, err
 	}
 	var doc LegacyV1
 	if err := json.Unmarshal(raw, &doc); err != nil {
-		return 0, err
+		return nil, nil, err
 	}
-	rows, err := packet.DecodeLegacyV1(doc.Observations)
+	records, err := packet.DecodeLegacyRecords(doc.Observations)
+	if err != nil {
+		return nil, nil, err
+	}
+	return &doc, records, nil
+}
+
+// LegacyImportReport summarizes an evidence-driven v1 import.
+type LegacyImportReport struct {
+	Path        string                      `json:"path"`
+	Confirmed   int                         `json:"confirmed"`
+	Total       int                         `json:"total"`
+	Admitted    int                         `json:"admitted"`
+	Expired     int                         `json:"expired"`
+	Resolutions []topology.LegacyResolution `json:"resolutions"`
+	Pending     []topology.LegacyResolution `json:"pending,omitempty"`
+}
+
+// ImportV1 consumes only the confirmed prefix of a v1 snapshot. Rows are
+// mapped to the subtype-qualified identity only when evidence (typed entries
+// already in the table, explicit subtype fields in the document, or the
+// optional inventory's port-id declarations) uniquely determines the LLDP
+// port subtype; unresolved rows are skipped and reported as pending by
+// ImportV1Detailed. The returned count is the confirmed watermark, preserving
+// the historical contract. Remaining TTL is calculated against the original
+// receive deadline. The optional inventory argument is accepted for
+// evidence-backed imports and may be omitted for the table-only path.
+func ImportV1(path string, t *neighbor.Table, restoreAt time.Time, inventories ...topology.Inventory) (int, error) {
+	var inventory topology.Inventory
+	if len(inventories) > 0 {
+		inventory = inventories[0]
+	}
+	report, err := ImportV1Detailed(path, t, restoreAt, inventory)
 	if err != nil {
 		return 0, err
 	}
-	if doc.Confirmed < 0 || doc.Confirmed > len(rows) {
-		return 0, fmt.Errorf("invalid confirmed watermark")
+	return report.Confirmed, nil
+}
+
+// ImportV1Detailed performs the same confirmed-prefix import but returns the
+// full per-row resolution report. The optional inventory supplies operator
+// port-id evidence for legacy rows that have no correlated table entry.
+func ImportV1Detailed(path string, t *neighbor.Table, restoreAt time.Time, inventory topology.Inventory) (LegacyImportReport, error) {
+	doc, records, err := LoadLegacyV1(path)
+	if err != nil {
+		return LegacyImportReport{}, err
 	}
-	snap := t.Snapshot(restoreAt)
+	if doc.Confirmed < 0 || doc.Confirmed > len(records) {
+		return LegacyImportReport{}, fmt.Errorf("invalid confirmed watermark")
+	}
+	report := LegacyImportReport{Path: path, Confirmed: doc.Confirmed, Total: len(records)}
+
+	base := t.Snapshot(restoreAt)
+	resolutions := topology.ResolveLegacyRecords(records, base, inventory)
+	report.Resolutions = resolutions
+
 	staged := neighbor.NewTable()
-	if err := staged.Restore(snap); err != nil {
-		return 0, err
+	if err := staged.Restore(base); err != nil {
+		return report, err
 	}
-	for _, o := range rows[:doc.Confirmed] {
-		deadline := o.ReceivedAt.Add(o.TTL)
-		if !restoreAt.Before(deadline) {
+	for _, row := range records[:doc.Confirmed] {
+		res := resolutions[row.Index]
+		if res.Status != topology.MigrationMapped {
+			report.Pending = append(report.Pending, res)
 			continue
 		}
-		o.TTL = deadline.Sub(restoreAt)
-		o.ReceivedAt = restoreAt
-		if _, err := staged.Apply(o); err != nil {
-			return 0, err
+		deadline := row.ReceivedAt().Add(row.TTL())
+		if !restoreAt.Before(deadline) {
+			report.Expired++
+			continue
 		}
+		o := packet.Observation{
+			Agent:      row.Agent,
+			LocalPort:  packet.CanonicalPort(row.Local),
+			Chassis:    res.Chassis,
+			Port:       res.Port,
+			TTL:        deadline.Sub(restoreAt),
+			Sequence:   row.Sequence,
+			ReceivedAt: restoreAt,
+			Aliases:    packet.CanonicalAliases(row.Local),
+		}
+		if err := o.Validate(); err != nil {
+			return report, fmt.Errorf("legacy row %d: %w", row.Index, err)
+		}
+		if _, err := staged.Apply(o); err != nil {
+			return report, fmt.Errorf("legacy row %d: %w", row.Index, err)
+		}
+		report.Admitted++
 	}
 	if err := t.Restore(staged.Snapshot(restoreAt)); err != nil {
-		return 0, err
+		return report, err
 	}
-	return doc.Confirmed, nil
+	return report, nil
 }

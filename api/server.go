@@ -41,6 +41,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /v1/withdrawals", s.withdraw)
 	s.mux.HandleFunc("POST /v1/clock/advance", s.advance)
 	s.mux.HandleFunc("POST /v1/snapshot", s.snapshot)
+	s.mux.HandleFunc("POST /v1/migrations/legacy", s.migrateLegacy)
+	s.mux.HandleFunc("GET /v1/migrations", s.migrations)
 	s.mux.HandleFunc("GET /v1/verify", s.verify)
 	s.mux.HandleFunc("GET /v1/audit", s.audit)
 }
@@ -234,6 +236,36 @@ func (s *Server) snapshot(w http.ResponseWriter, r *http.Request) {
 	}
 	view := s.service.View()
 	writeJSON(w, 200, response{OK: true, Generation: view.Generation, Data: map[string]string{"state_dir": s.service.StateDirectory()}})
+}
+
+type migrationRequest struct {
+	Path string `json:"path"`
+}
+
+func (s *Server) migrateLegacy(w http.ResponseWriter, r *http.Request) {
+	var in migrationRequest
+	if !decode(w, r, s.maxBody, &in) {
+		return
+	}
+	if strings.TrimSpace(in.Path) == "" {
+		fail(w, http.StatusBadRequest, errors.New("path required"))
+		return
+	}
+	report, err := s.service.MigrateLegacyFile(in.Path)
+	if err != nil {
+		fail(w, http.StatusUnprocessableEntity, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, response{OK: true, Generation: s.service.View().Generation, Data: report})
+}
+
+func (s *Server) migrations(w http.ResponseWriter, r *http.Request) {
+	report, ok := s.service.LastMigration()
+	if !ok {
+		fail(w, http.StatusNotFound, errors.New("no legacy migration has run in this process"))
+		return
+	}
+	writeJSON(w, http.StatusOK, response{OK: true, Data: report})
 }
 func (s *Server) verify(w http.ResponseWriter, r *http.Request) {
 	if err := s.service.Verify(); err != nil {

@@ -25,6 +25,8 @@ type Service struct {
 	views     map[uint64]topology.View
 	viewOrder []uint64
 	maxViews  int
+
+	lastMigration *topology.LegacyMigration
 }
 
 type Options struct {
@@ -226,3 +228,94 @@ func (s *Service) Save() error {
 	return s.store.SaveSnapshot(s.table, s.clock.Now())
 }
 func (s *Service) StateDirectory() string { return s.store.Directory() }
+
+// MigrateLegacyFile opens a text-only v1 snapshot, resolves each record's
+// LLDP port subtype against the evidence currently available (explicit
+// subtype fields, recovered typed observations, and inventory port ids), and
+// durably admits the uniquely mapped confirmed rows through the normal batch
+// journal. Records that cannot be resolved are reported pending-confirmation
+// and never receive a guessed subtype. The returned report also bridges the
+// synthesized old-scheme view to the current subtype-qualified view so the same
+// physical chains keep diff continuity.
+func (s *Service) MigrateLegacyFile(path string) (topology.LegacyMigration, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.migrateLegacyLocked(path)
+}
+
+// MigrateLegacy is an alias for MigrateLegacyFile using the task vocabulary.
+func (s *Service) MigrateLegacy(path string) (topology.LegacyMigration, error) {
+	return s.MigrateLegacyFile(path)
+}
+
+func (s *Service) migrateLegacyLocked(path string) (topology.LegacyMigration, error) {
+	doc, records, err := state.LoadLegacyV1(path)
+	if err != nil {
+		return topology.LegacyMigration{}, err
+	}
+	now := s.clock.Now().UTC()
+	beforeSnap := s.table.Snapshot(now)
+	resolutions := topology.ResolveLegacyRecords(records, beforeSnap, s.inventory)
+
+	result := topology.LegacyMigration{
+		Path:        path,
+		At:          now,
+		Confirmed:   doc.Confirmed,
+		Total:       len(records),
+		Resolutions: resolutions,
+		Changes:     []topology.LinkChange{},
+	}
+	byIndex := map[int]topology.LegacyResolution{}
+	for _, r := range resolutions {
+		byIndex[r.Index] = r
+	}
+	for _, row := range records[:doc.Confirmed] {
+		res := byIndex[row.Index]
+		if res.Status != topology.MigrationMapped {
+			continue
+		}
+		deadline := row.ReceivedAt().Add(row.TTL())
+		if !now.Before(deadline) {
+			result.Expired++
+			continue
+		}
+		o := packet.Observation{
+			Agent:      row.Agent,
+			LocalPort:  packet.CanonicalPort(row.Local),
+			Chassis:    res.Chassis,
+			Port:       res.Port,
+			TTL:        deadline.Sub(now),
+			Sequence:   row.Sequence,
+			ReceivedAt: now,
+			Aliases:    packet.CanonicalAliases(row.Local),
+		}
+		if _, err := s.applyLocked(o); err != nil {
+			return result, err
+		}
+		result.Admitted++
+	}
+
+	// The continuity baseline is the confirmed prefix the old snapshot had
+	// admitted; unconfirmed tail rows stay in Resolutions as history and are
+	// not part of the migrated live view.
+	before, err := topology.LegacyRecordView(records[:doc.Confirmed], now, s.inventory)
+	if err != nil {
+		return result, err
+	}
+	after := topology.Reconcile(s.table.Snapshot(now), s.inventory)
+	result.Plan = topology.PlanMigration(before, after)
+	result.Changes = topology.DiffContinuity(before, after, result.Plan)
+	saved := result
+	s.lastMigration = &saved
+	return result, nil
+}
+
+// LastMigration returns the most recent legacy migration report, if any.
+func (s *Service) LastMigration() (topology.LegacyMigration, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.lastMigration == nil {
+		return topology.LegacyMigration{}, false
+	}
+	return *s.lastMigration, true
+}

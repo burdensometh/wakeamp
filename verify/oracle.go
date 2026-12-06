@@ -5,7 +5,6 @@ import (
 	"encoding/hex"
 	"fmt"
 	"sort"
-	"strings"
 	"wakeamp/neighbor"
 	"wakeamp/topology"
 )
@@ -19,6 +18,7 @@ func ColdReconcile(s neighbor.Snapshot, inventory topology.Inventory) topology.V
 	}
 	arcs := []arc{}
 	unknown := map[string]struct{}{}
+	bindings := topology.ResolvePortBindings(s, inventory)
 	for _, e := range s.Entries {
 		if !e.ActiveAt(s.At) {
 			continue
@@ -28,7 +28,9 @@ func ColdReconcile(s neighbor.Snapshot, inventory topology.Inventory) topology.V
 			unknown[e.Observation.Agent] = struct{}{}
 			continue
 		}
-		arcs = append(arcs, arc{local: topology.Endpoint{Chassis: a.Chassis.Canonical(), Port: a.CanonicalLocalPort(e.Observation.LocalPort), Agent: e.Observation.Agent}, remote: topology.Endpoint{Chassis: e.Observation.Chassis.Canonical(), Port: strings.ToLower(strings.TrimSpace(e.Observation.Port.Value))}, entry: e})
+		local := topology.NewLocalEndpoint(e.Observation.Agent, a, e.Observation.LocalPort, bindings)
+		remote := topology.NewRemoteEndpoint(e.Observation)
+		arcs = append(arcs, arc{local: local, remote: remote, entry: e})
 	}
 	view := topology.View{Generation: s.Generation, At: s.At}
 	for a := range unknown {
