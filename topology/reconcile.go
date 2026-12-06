@@ -32,8 +32,79 @@ func canonicalPair(a, b Endpoint) (Endpoint, Endpoint) {
 	return b, a
 }
 
+// directedOf classifies one observation into a directed edge. The second
+// return value is false when the agent is outside the inventory, in which
+// case the observation contributes to View.UnknownAgents instead.
+func directedOf(entry neighbor.Entry, inventory Inventory) (directed, bool) {
+	o := entry.Observation
+	agent, ok := inventory.Agent(o.Agent)
+	if !ok {
+		return directed{}, false
+	}
+	local := Endpoint{Chassis: agent.Chassis.Canonical(), Port: agent.CanonicalLocalPort(o.LocalPort), Agent: o.Agent}
+	remote := Endpoint{Chassis: o.Chassis.Canonical(), Port: packetPort(o.Port.Value)}
+	return directed{local: local, remote: remote, entry: entry, aggregation: o.AggregationID}, true
+}
+
 func evidenceOf(d directed) Evidence {
 	return Evidence{Source: d.entry.Key(), Local: d.local, Remote: d.remote, Sequence: d.entry.Observation.Sequence, ObservedAt: d.entry.Observation.ReceivedAt, Deadline: d.entry.Deadline, AggregationID: d.aggregation, FrameDigest: d.entry.Observation.FrameDigest}
+}
+
+// deriveLink reduces the directed edges of one endpoint pair into a link.
+// incomingCount reports how many distinct local endpoints observe an endpoint
+// key. It is shared by Reconcile and Reconciler so both derive links the same
+// way for the same edges. The canonical endpoints come from the edge with the
+// smallest source key, which is what Reconcile's snapshot ordering presents
+// first; the choice is therefore independent of row order.
+func deriveLink(id string, rows []directed, incomingCount func(string) int, generation uint64) Link {
+	first := rows[0]
+	for _, row := range rows[1:] {
+		if row.entry.Key() < first.entry.Key() {
+			first = row
+		}
+	}
+	a, b := canonicalPair(first.local, first.remote)
+	link := Link{ID: id, A: a, B: b, State: SingleSided, Confidence: 45, Generation: generation}
+	reciprocal := false
+	aggs := map[string]struct{}{}
+	reasons := map[string]struct{}{}
+	for _, row := range rows {
+		link.Evidence = append(link.Evidence, evidenceOf(row))
+		if row.aggregation != "" {
+			aggs[row.aggregation] = struct{}{}
+		}
+		for _, other := range rows {
+			if row.local.Key() == other.remote.Key() && row.remote.Key() == other.local.Key() {
+				reciprocal = true
+			}
+		}
+	}
+	if reciprocal {
+		link.State = Bilateral
+		link.Confidence = 100
+	} else {
+		reasons["missing-reverse-observation"] = struct{}{}
+	}
+	if incomingCount(a.Key()) > 1 || incomingCount(b.Key()) > 1 {
+		link.State = Conflicted
+		link.Confidence = 20
+		reasons["endpoint-observed-from-multiple-ports"] = struct{}{}
+	}
+	if len(aggs) == 1 {
+		for a := range aggs {
+			link.AggregationID = a
+		}
+	} else if len(aggs) > 1 {
+		link.State = Conflicted
+		link.Confidence = 15
+		reasons["aggregation-id-mismatch"] = struct{}{}
+	}
+	for r := range reasons {
+		link.Reasons = append(link.Reasons, r)
+	}
+	sort.Strings(link.Reasons)
+	sort.Slice(link.Evidence, func(i, j int) bool { return link.Evidence[i].Source < link.Evidence[j].Source })
+	return link
 }
 
 // Reconcile is the online projection. It never mutates neighbor state, so a
@@ -41,25 +112,14 @@ func evidenceOf(d directed) Evidence {
 func Reconcile(snapshot neighbor.Snapshot, inventory Inventory) View {
 	view := View{Generation: snapshot.Generation, At: snapshot.At}
 	unknown := map[string]struct{}{}
-	directions := []directed{}
-	for _, entry := range snapshot.ActiveEntries() {
-		o := entry.Observation
-		agent, ok := inventory.Agent(o.Agent)
-		if !ok {
-			unknown[o.Agent] = struct{}{}
-			continue
-		}
-		local := Endpoint{Chassis: agent.Chassis.Canonical(), Port: agent.CanonicalLocalPort(o.LocalPort), Agent: o.Agent}
-		remote := Endpoint{Chassis: o.Chassis.Canonical(), Port: packetPort(o.Port.Value)}
-		directions = append(directions, directed{local: local, remote: remote, entry: entry, aggregation: o.AggregationID})
-	}
-	for a := range unknown {
-		view.UnknownAgents = append(view.UnknownAgents, a)
-	}
-	sort.Strings(view.UnknownAgents)
 	byPair := map[string][]directed{}
 	incoming := map[string]map[string]struct{}{}
-	for _, d := range directions {
+	for _, entry := range snapshot.ActiveEntries() {
+		d, ok := directedOf(entry, inventory)
+		if !ok {
+			unknown[entry.Observation.Agent] = struct{}{}
+			continue
+		}
 		id := endpointPairID(d.local, d.remote)
 		byPair[id] = append(byPair[id], d)
 		if incoming[d.remote.Key()] == nil {
@@ -67,49 +127,13 @@ func Reconcile(snapshot neighbor.Snapshot, inventory Inventory) View {
 		}
 		incoming[d.remote.Key()][d.local.Key()] = struct{}{}
 	}
+	for a := range unknown {
+		view.UnknownAgents = append(view.UnknownAgents, a)
+	}
+	sort.Strings(view.UnknownAgents)
+	incomingCount := func(key string) int { return len(incoming[key]) }
 	for id, rows := range byPair {
-		a, b := canonicalPair(rows[0].local, rows[0].remote)
-		link := Link{ID: id, A: a, B: b, State: SingleSided, Confidence: 45, Generation: snapshot.Generation}
-		reciprocal := false
-		aggs := map[string]struct{}{}
-		reasons := map[string]struct{}{}
-		for _, row := range rows {
-			link.Evidence = append(link.Evidence, evidenceOf(row))
-			if row.aggregation != "" {
-				aggs[row.aggregation] = struct{}{}
-			}
-			for _, other := range rows {
-				if row.local.Key() == other.remote.Key() && row.remote.Key() == other.local.Key() {
-					reciprocal = true
-				}
-			}
-		}
-		if reciprocal {
-			link.State = Bilateral
-			link.Confidence = 100
-		} else {
-			reasons["missing-reverse-observation"] = struct{}{}
-		}
-		if len(incoming[a.Key()]) > 1 || len(incoming[b.Key()]) > 1 {
-			link.State = Conflicted
-			link.Confidence = 20
-			reasons["endpoint-observed-from-multiple-ports"] = struct{}{}
-		}
-		if len(aggs) == 1 {
-			for a := range aggs {
-				link.AggregationID = a
-			}
-		} else if len(aggs) > 1 {
-			link.State = Conflicted
-			link.Confidence = 15
-			reasons["aggregation-id-mismatch"] = struct{}{}
-		}
-		for r := range reasons {
-			link.Reasons = append(link.Reasons, r)
-		}
-		sort.Strings(link.Reasons)
-		sort.Slice(link.Evidence, func(i, j int) bool { return link.Evidence[i].Source < link.Evidence[j].Source })
-		view.Links = append(view.Links, link)
+		view.Links = append(view.Links, deriveLink(id, rows, incomingCount, snapshot.Generation))
 	}
 	SortLinks(view.Links)
 	return view

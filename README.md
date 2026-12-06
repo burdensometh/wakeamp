@@ -54,12 +54,13 @@ The production hook interface exists to let an embedding process observe durable
 - More than one local endpoint claiming the same remote endpoint is conflicted rather than silently chosen.
 - Expiry removes evidence from derived topology; snapshots keep the terminal status so a restart cannot resurrect it.
 - Every API result is tied to a neighbor generation. Diff requests never mix rows from separate generations.
+- One committed batch publishes exactly one generation, however many ports it touched. Publishing recomputes only the links whose evidence or conflict inputs changed; the published view always equals a full reconciliation of its generation, and any gap in the change record falls back to a full recompute.
 
 ## Repository layout
 
 - `packet`: Ethernet/LLDP and v1 observation codecs.
 - `neighbor`: authoritative observation table and lifecycle.
-- `topology`: online link reconciliation and view diffs.
+- `topology`: online link reconciliation, incremental view publishing, and view diffs.
 - `expiry`: clocks and deadline scheduling.
 - `state`: journal, snapshots, batch commit and v1 import.
 - `api`: HTTP contracts.

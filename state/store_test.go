@@ -22,12 +22,15 @@ func TestAtomicBatchAndRecovery(t *testing.T) {
 	at := time.Unix(100, 0).UTC()
 	a := observation("a", "eth1", "b", "eth9", 1, at)
 	b := observation("b", "eth9", "a", "eth1", 1, at)
-	snap, err := store.Commit(table, Batch{ID: "pair-1", CommittedAt: at, Events: []Event{{Kind: Observe, Observation: &a, At: at}, {Kind: Observe, Observation: &b, At: at}}})
+	snap, changes, err := store.Commit(table, Batch{ID: "pair-1", CommittedAt: at, Events: []Event{{Kind: Observe, Observation: &a, At: at}, {Kind: Observe, Observation: &b, At: at}}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(snap.Entries) != 2 {
 		t.Fatalf("batch not complete")
+	}
+	if len(changes) != 2 || changes[0].Generation != 1 || changes[1].Generation != 2 {
+		t.Fatalf("bad change records %#v", changes)
 	}
 	fresh := neighbor.NewTable()
 	store2, _ := Open(dir, nil)
@@ -45,7 +48,9 @@ func TestIgnoresPartialTail(t *testing.T) {
 	table := neighbor.NewTable()
 	at := time.Unix(100, 0).UTC()
 	a := observation("a", "eth1", "b", "eth9", 1, at)
-	store.Commit(table, Batch{ID: "one", CommittedAt: at, Events: []Event{{Kind: Observe, Observation: &a, At: at}}})
+	if _, _, err := store.Commit(table, Batch{ID: "one", CommittedAt: at, Events: []Event{{Kind: Observe, Observation: &a, At: at}}}); err != nil {
+		t.Fatal(err)
+	}
 	f, err := os.OpenFile(filepath.Join(dir, "events-v2.jsonl"), os.O_APPEND|os.O_WRONLY, 0)
 	if err != nil {
 		t.Fatal(err)

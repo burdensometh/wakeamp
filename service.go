@@ -15,16 +15,17 @@ import (
 )
 
 type Service struct {
-	mu        sync.RWMutex
-	clock     expiry.Clock
-	manual    *expiry.ManualClock
-	table     *neighbor.Table
-	scheduler *expiry.Scheduler
-	inventory topology.Inventory
-	store     *state.Store
-	views     map[uint64]topology.View
-	viewOrder []uint64
-	maxViews  int
+	mu         sync.RWMutex
+	clock      expiry.Clock
+	manual     *expiry.ManualClock
+	table      *neighbor.Table
+	scheduler  *expiry.Scheduler
+	inventory  topology.Inventory
+	store      *state.Store
+	reconciler *topology.Reconciler
+	views      map[uint64]topology.View
+	viewOrder  []uint64
+	maxViews   int
 }
 
 type Options struct {
@@ -53,7 +54,7 @@ func New(opts Options) (*Service, error) {
 		return nil, err
 	}
 	svc.rebuildSchedule()
-	svc.rememberView()
+	svc.publishView(nil)
 	return svc, nil
 }
 
@@ -65,16 +66,35 @@ func (s *Service) rebuildSchedule() {
 		}
 	}
 }
-func (s *Service) rememberView() topology.View {
+
+// publishView derives and retains the view for the current table generation.
+// The changes are the effective neighbor mutations since the last published
+// generation; when they provably cover every intermediate generation the
+// reconciler recomputes only the affected links. Otherwise — startup,
+// recovery, or any gap — it falls back to a full rebuild, so a published view
+// always equals a full Reconcile of its generation. One call publishes
+// exactly one generation, however many ports the batch touched.
+func (s *Service) publishView(changes []neighbor.Change) topology.View {
 	snap := s.table.Snapshot(s.clock.Now())
-	view := topology.Reconcile(snap, s.inventory)
+	if s.reconciler != nil {
+		if view, ok := s.reconciler.Apply(snap, changes); ok {
+			s.retainView(view)
+			return view
+		}
+	}
+	s.reconciler = topology.NewReconciler(snap, s.inventory)
+	view := s.reconciler.View()
+	s.retainView(view)
+	return view
+}
+
+func (s *Service) retainView(view topology.View) {
 	s.views[view.Generation] = view
 	s.viewOrder = append(s.viewOrder, view.Generation)
 	if len(s.viewOrder) > s.maxViews {
 		delete(s.views, s.viewOrder[0])
 		s.viewOrder = s.viewOrder[1:]
 	}
-	return view
 }
 
 func (s *Service) IngestFrame(frame []byte, opts packet.DecodeOptions) (neighbor.ApplyResult, error) {
@@ -101,7 +121,7 @@ func (s *Service) applyLocked(o packet.Observation) (neighbor.ApplyResult, error
 	event := state.Event{Kind: state.Observe, Observation: &o, At: o.ReceivedAt}
 	batch := state.Batch{ID: fmt.Sprintf("obs-%s-%d-%s", o.SourceKey(), o.Sequence, shortDigest(o.FrameDigest)), Events: []state.Event{event}, CommittedAt: s.clock.Now()}
 	before := s.table.Generation()
-	snap, err := s.store.Commit(s.table, batch)
+	snap, changes, err := s.store.Commit(s.table, batch)
 	if err != nil {
 		return neighbor.ApplyResult{}, err
 	}
@@ -109,7 +129,7 @@ func (s *Service) applyLocked(o packet.Observation) (neighbor.ApplyResult, error
 	if ok && entry.Status == neighbor.Active {
 		s.scheduler.Schedule(expiry.Deadline{Key: entry.Key(), At: entry.Deadline, Sequence: entry.Observation.Sequence})
 	}
-	s.rememberView()
+	s.publishView(changes)
 	return neighbor.ApplyResult{Key: o.SourceKey(), Generation: snap.Generation, Changed: snap.Generation != before, Current: &entry}, nil
 }
 
@@ -126,12 +146,12 @@ func shortDigest(v string) string {
 func (s *Service) CommitBatch(id string, events []state.Event) (neighbor.Snapshot, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	snap, err := s.store.Commit(s.table, state.Batch{ID: id, Events: events, CommittedAt: s.clock.Now()})
+	snap, changes, err := s.store.Commit(s.table, state.Batch{ID: id, Events: events, CommittedAt: s.clock.Now()})
 	if err != nil {
 		return neighbor.Snapshot{}, err
 	}
 	s.rebuildSchedule()
-	s.rememberView()
+	s.publishView(changes)
 	return snap, nil
 }
 
@@ -153,7 +173,7 @@ func (s *Service) Advance(d time.Duration) (topology.View, error) {
 			return topology.View{}, err
 		}
 	}
-	return s.rememberView(), nil
+	return s.publishView(changes), nil
 }
 
 func (s *Service) Snapshot() neighbor.Snapshot {

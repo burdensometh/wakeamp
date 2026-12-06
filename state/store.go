@@ -72,78 +72,86 @@ func applyEvent(t *neighbor.Table, e Event) error {
 	}
 }
 
-func applyBatch(base neighbor.Snapshot, b Batch) (neighbor.Snapshot, error) {
+// applyBatch stages the batch on a scratch table. It returns the resulting
+// snapshot plus the effective change records, whose generations run
+// contiguously from base.Generation+1; callers can therefore prove nothing
+// was skipped and use them for incremental derivation.
+func applyBatch(base neighbor.Snapshot, b Batch) (neighbor.Snapshot, []neighbor.Change, error) {
 	staged := neighbor.NewTable()
 	if err := staged.Restore(base); err != nil {
-		return neighbor.Snapshot{}, err
+		return neighbor.Snapshot{}, nil, err
 	}
 	for _, e := range b.Events {
 		if err := applyEvent(staged, e); err != nil {
-			return neighbor.Snapshot{}, err
+			return neighbor.Snapshot{}, nil, err
 		}
 	}
-	return staged.Snapshot(b.CommittedAt), nil
+	return staged.Snapshot(b.CommittedAt), staged.ChangesAfter(base.Generation), nil
 }
 
-func (s *Store) Commit(t *neighbor.Table, b Batch) (neighbor.Snapshot, error) {
+// Commit appends the batch to the journal and restores the table to the
+// result. Alongside the new snapshot it returns the batch's effective change
+// records. A duplicate batch ID is idempotent: it returns the unchanged base
+// snapshot with no changes.
+func (s *Store) Commit(t *neighbor.Table, b Batch) (neighbor.Snapshot, []neighbor.Change, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if b.ID == "" {
-		return neighbor.Snapshot{}, errors.New("batch id required")
+		return neighbor.Snapshot{}, nil, errors.New("batch id required")
 	}
 	if b.CommittedAt.IsZero() {
 		b.CommittedAt = time.Now().UTC()
 	}
 	base := t.Snapshot(b.CommittedAt)
 	b.PreviousGeneration = base.Generation
-	next, err := applyBatch(base, b)
+	next, changes, err := applyBatch(base, b)
 	if err != nil {
-		return neighbor.Snapshot{}, err
+		return neighbor.Snapshot{}, nil, err
 	}
 	b.ResultGeneration = next.Generation
 	sum, _, err := checksumBatch(b)
 	if err != nil {
-		return neighbor.Snapshot{}, err
+		return neighbor.Snapshot{}, nil, err
 	}
 	if previous, ok := s.seen[b.ID]; ok {
 		if previous != sum {
-			return neighbor.Snapshot{}, fmt.Errorf("batch %s reused with different content", b.ID)
+			return neighbor.Snapshot{}, nil, fmt.Errorf("batch %s reused with different content", b.ID)
 		}
-		return base, nil
+		return base, nil, nil
 	}
 	if err := s.hooks.BeforeJournalAppend(b); err != nil {
-		return neighbor.Snapshot{}, err
+		return neighbor.Snapshot{}, nil, err
 	}
 	env := envelope{Version: 2, Checksum: sum, Batch: b}
 	line, err := json.Marshal(env)
 	if err != nil {
-		return neighbor.Snapshot{}, err
+		return neighbor.Snapshot{}, nil, err
 	}
 	line = append(line, '\n')
 	f, err := os.OpenFile(s.journal, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
-		return neighbor.Snapshot{}, err
+		return neighbor.Snapshot{}, nil, err
 	}
 	_, writeErr := f.Write(line)
 	syncErr := f.Sync()
 	closeErr := f.Close()
 	if writeErr != nil {
-		return neighbor.Snapshot{}, writeErr
+		return neighbor.Snapshot{}, nil, writeErr
 	}
 	if syncErr != nil {
-		return neighbor.Snapshot{}, syncErr
+		return neighbor.Snapshot{}, nil, syncErr
 	}
 	if closeErr != nil {
-		return neighbor.Snapshot{}, closeErr
+		return neighbor.Snapshot{}, nil, closeErr
 	}
 	if err := s.hooks.AfterJournalSync(b); err != nil {
-		return neighbor.Snapshot{}, err
+		return neighbor.Snapshot{}, nil, err
 	}
 	if err := t.Restore(next); err != nil {
-		return neighbor.Snapshot{}, err
+		return neighbor.Snapshot{}, nil, err
 	}
 	s.seen[b.ID] = sum
-	return next, nil
+	return next, changes, nil
 }
 
 func (s *Store) SaveSnapshot(t *neighbor.Table, at time.Time) error {
@@ -227,7 +235,7 @@ func (s *Store) Recover(t *neighbor.Table, at time.Time) (Recovery, error) {
 			continue
 		}
 		base := t.Snapshot(at)
-		next, err := applyBatch(base, env.Batch)
+		next, _, err := applyBatch(base, env.Batch)
 		if err != nil {
 			return receipt, fmt.Errorf("replay batch %s: %w", env.Batch.ID, err)
 		}
