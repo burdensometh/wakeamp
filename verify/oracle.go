@@ -6,21 +6,38 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 	"wakeamp/neighbor"
 	"wakeamp/topology"
 )
 
 // ColdReconcile deliberately does not call topology.Reconcile. It is slower
 // and straightforward, which makes it suitable as an independent reference.
+// It uses the default options (no maintenance retention), matching the
+// historical TTL-expiry behavior.
 func ColdReconcile(s neighbor.Snapshot, inventory topology.Inventory) topology.View {
+	return ColdReconcileWithOptions(s, inventory, topology.ReconcileOptions{})
+}
+
+// ColdReconcileWithOptions is the independent reference for a maintenance-aware
+// projection. It duplicates the retention classification and link rules rather
+// than calling the online reconciler.
+func ColdReconcileWithOptions(s neighbor.Snapshot, inventory topology.Inventory, opts topology.ReconcileOptions) topology.View {
+	retention := opts.MaintenanceRetention
+	if retention < 0 {
+		retention = 0
+	}
 	type arc struct {
 		local, remote topology.Endpoint
 		entry         neighbor.Entry
+		held          bool
+		holdUntil     time.Time
 	}
 	arcs := []arc{}
 	unknown := map[string]struct{}{}
 	for _, e := range s.Entries {
-		if !e.ActiveAt(s.At) {
+		class := topology.ClassifyEvidence(e, s.At, retention)
+		if class == topology.EvidenceGone {
 			continue
 		}
 		a, ok := inventory.Agent(e.Observation.Agent)
@@ -28,7 +45,11 @@ func ColdReconcile(s neighbor.Snapshot, inventory topology.Inventory) topology.V
 			unknown[e.Observation.Agent] = struct{}{}
 			continue
 		}
-		arcs = append(arcs, arc{local: topology.Endpoint{Chassis: a.Chassis.Canonical(), Port: a.CanonicalLocalPort(e.Observation.LocalPort), Agent: e.Observation.Agent}, remote: topology.Endpoint{Chassis: e.Observation.Chassis.Canonical(), Port: strings.ToLower(strings.TrimSpace(e.Observation.Port.Value))}, entry: e})
+		row := arc{local: topology.Endpoint{Chassis: a.Chassis.Canonical(), Port: a.CanonicalLocalPort(e.Observation.LocalPort), Agent: e.Observation.Agent}, remote: topology.Endpoint{Chassis: e.Observation.Chassis.Canonical(), Port: strings.ToLower(strings.TrimSpace(e.Observation.Port.Value))}, entry: e, held: class == topology.EvidenceHeld}
+		if row.held {
+			row.holdUntil = e.Deadline.Add(retention)
+		}
+		arcs = append(arcs, row)
 	}
 	view := topology.View{Generation: s.Generation, At: s.At}
 	for a := range unknown {
@@ -65,21 +86,42 @@ func ColdReconcile(s neighbor.Snapshot, inventory topology.Inventory) topology.V
 		sum := sha256.Sum256([]byte(left.Key() + "\x00" + right.Key()))
 		link := topology.Link{ID: "lnk-" + hex.EncodeToString(sum[:8]), A: left, B: right, State: topology.SingleSided, Confidence: 45, Generation: s.Generation}
 		reverse := false
+		heldRows := 0
+		liveRows := 0
+		var holdDeadline time.Time
 		aggs := map[string]struct{}{}
 		for _, g := range group {
 			if g.local.Key() == a.remote.Key() && g.remote.Key() == a.local.Key() {
 				reverse = true
+			}
+			if g.held {
+				heldRows++
+				if holdDeadline.IsZero() || g.holdUntil.After(holdDeadline) {
+					holdDeadline = g.holdUntil
+				}
+			} else {
+				liveRows++
 			}
 			if g.entry.Observation.AggregationID != "" {
 				aggs[g.entry.Observation.AggregationID] = struct{}{}
 			}
 			link.Evidence = append(link.Evidence, topology.Evidence{Source: g.entry.Key(), Local: g.local, Remote: g.remote, Sequence: g.entry.Observation.Sequence, ObservedAt: g.entry.Observation.ReceivedAt, Deadline: g.entry.Deadline, AggregationID: g.entry.Observation.AggregationID, FrameDigest: g.entry.Observation.FrameDigest})
 		}
-		if reverse {
+		switch {
+		case heldRows > 0 && reverse:
+			link.State = topology.Maintenance
+			link.Confidence = 60
+			deadline := holdDeadline
+			link.MaintenanceUntil = &deadline
+			link.Reasons = append(link.Reasons, "maintenance-retention")
+		case reverse:
 			link.State = topology.Bilateral
 			link.Confidence = 100
-		} else {
+		default:
 			link.Reasons = append(link.Reasons, "missing-reverse-observation")
+		}
+		if heldRows > 0 && !reverse && liveRows == 0 {
+			continue
 		}
 		if incoming(left.Key()) > 1 || incoming(right.Key()) > 1 {
 			link.State = topology.Conflicted
@@ -156,6 +198,13 @@ func Compare(online, reference topology.View) []Mismatch {
 }
 
 func Check(snapshot neighbor.Snapshot, view topology.View, inventory topology.Inventory) error {
+	return CheckWithOptions(snapshot, view, inventory, topology.ReconcileOptions{})
+}
+
+// CheckWithOptions verifies the online view against the independent cold
+// reconciliation using the same projection options (including maintenance
+// retention).
+func CheckWithOptions(snapshot neighbor.Snapshot, view topology.View, inventory topology.Inventory, opts topology.ReconcileOptions) error {
 	if snapshot.Generation != view.Generation {
 		return fmt.Errorf("generation mismatch")
 	}
@@ -165,7 +214,7 @@ func Check(snapshot neighbor.Snapshot, view topology.View, inventory topology.In
 	if err := view.Validate(); err != nil {
 		return err
 	}
-	if mismatches := Compare(view, ColdReconcile(snapshot, inventory)); len(mismatches) > 0 {
+	if mismatches := Compare(view, ColdReconcileWithOptions(snapshot, inventory, opts)); len(mismatches) > 0 {
 		return fmt.Errorf("%d oracle mismatches, first=%s/%s", len(mismatches), mismatches[0].LinkID, mismatches[0].Field)
 	}
 	return nil

@@ -23,6 +23,19 @@ const (
 	SingleSided LinkState = "single-sided"
 	Bilateral   LinkState = "bilateral"
 	Conflicted  LinkState = "conflicted"
+	// Maintenance marks a link that was bilaterally confirmed and whose evidence
+	// TTL has since expired, but which is still retained inside the configured
+	// planned-maintenance retention window. The original link identity and
+	// evidence are preserved; it is removed only when the window elapses without
+	// a bidirectional refresh or an explicit termination (TTL=0 withdrawal or
+	// device-inventory deletion).
+	Maintenance LinkState = "maintenance"
+
+	// LinkMaintenance / StateMaintenance / MaintenanceState are spelling aliases
+	// for Maintenance kept for callers that prefer a prefixed constant name.
+	LinkMaintenance  LinkState = Maintenance
+	StateMaintenance LinkState = Maintenance
+	MaintenanceState LinkState = Maintenance
 )
 
 type Evidence struct {
@@ -46,6 +59,10 @@ type Link struct {
 	Evidence      []Evidence `json:"evidence"`
 	Reasons       []string   `json:"reasons,omitempty"`
 	Generation    uint64     `json:"generation"`
+	// MaintenanceUntil is the absolute end of the planned-maintenance retention
+	// window for a Maintenance link. The window is anchored to the persisted TTL
+	// deadline, so restarting the process never restarts the retention duration.
+	MaintenanceUntil *time.Time `json:"maintenance_until,omitempty"`
 }
 
 type View struct {

@@ -13,6 +13,7 @@ import (
 	"wakeamp"
 	"wakeamp/packet"
 	"wakeamp/state"
+	"wakeamp/topology"
 )
 
 type Server struct {
@@ -43,6 +44,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /v1/snapshot", s.snapshot)
 	s.mux.HandleFunc("GET /v1/verify", s.verify)
 	s.mux.HandleFunc("GET /v1/audit", s.audit)
+	s.mux.HandleFunc("GET /v1/maintenance", s.maintenance)
 }
 
 type response struct {
@@ -262,6 +264,26 @@ func (s *Server) audit(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) maintenance(w http.ResponseWriter, r *http.Request) {
+	view := s.service.View()
+	retention := s.service.MaintenanceRetention()
+	held := make([]topology.Link, 0)
+	for _, link := range view.Links {
+		if link.State == topology.Maintenance {
+			held = append(held, link)
+		}
+	}
+	writeJSON(w, http.StatusOK, response{
+		OK:         true,
+		Generation: view.Generation,
+		Data: map[string]any{
+			"retention":             retention.String(),
+			"retention_nanoseconds": int64(retention),
+			"maintenance_links":     held,
+		},
+	})
+}
+
 type statusRecorder struct {
 	http.ResponseWriter
 	status int
@@ -271,6 +293,7 @@ func (r *statusRecorder) WriteHeader(status int) {
 	r.status = status
 	r.ResponseWriter.WriteHeader(status)
 }
+
 func (s *Server) logging(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		rec := &statusRecorder{ResponseWriter: w, status: 200}

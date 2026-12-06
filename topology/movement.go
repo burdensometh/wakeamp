@@ -55,6 +55,25 @@ func trustedLink(links []Link) (Link, bool) {
 	return trusted[0], true
 }
 
+// maintenanceContinuation returns the unique Maintenance link that preserves
+// the identity of a previously trusted bilateral link across a TTL maintenance
+// hold. Such a link is the original link retained in maintenance state, not a
+// new location claim, so move detection must not report it as a move.
+func maintenanceContinuation(links []Link, oldLinkID string) (Link, bool) {
+	var found Link
+	count := 0
+	for _, link := range links {
+		if link.ID == oldLinkID && link.State == Maintenance {
+			found = link
+			count++
+		}
+	}
+	if count != 1 {
+		return Link{}, false
+	}
+	return found, true
+}
+
 // DetectMoves compares two complete topology generations. A move is confirmed
 // only when exactly one old and one new bilateral link claim the endpoint.
 // Single-sided new evidence remains a candidate and competing new claims remain
@@ -80,6 +99,18 @@ func DetectMoves(before, after View) []Move {
 		newTrusted, newOK := trustedLink(newByRemote[remote])
 		if oldOK && newOK && oldTrusted.ID == newTrusted.ID {
 			continue
+		}
+		// A TTL maintenance hold retains the original bilateral link under the
+		// same id in Maintenance state. That is the original link kept alive,
+		// not a new location claim, so it must not be reported as a move. A
+		// different link with fresh unique bilateral confirmation is still a
+		// genuine move and falls through to the confirmed branch.
+		if oldOK {
+			if _, retained := maintenanceContinuation(newByRemote[remote], oldTrusted.ID); retained {
+				if !newOK || newTrusted.ID == oldTrusted.ID {
+					continue
+				}
+			}
 		}
 		move := Move{RemoteEndpoint: remote, At: after.At}
 		if oldOK {

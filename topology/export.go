@@ -81,6 +81,9 @@ func (v View) DOT() string {
 		case Bilateral:
 			style = "solid"
 			color = "#16803a"
+		case Maintenance:
+			style = "dashed"
+			color = "#b54708"
 		case Conflicted:
 			style = "bold"
 			color = "#b42318"

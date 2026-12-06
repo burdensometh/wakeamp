@@ -1,0 +1,7 @@
+# Local runtime state for the example configuration (journal + snapshots).
+var/
+
+# Local build outputs.
+/wakeamp
+/wakeamp-*
+*.test

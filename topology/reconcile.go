@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 	"wakeamp/neighbor"
 )
 
@@ -14,6 +15,8 @@ type directed struct {
 	remote      Endpoint
 	entry       neighbor.Entry
 	aggregation string
+	held        bool
+	holdUntil   time.Time
 }
 
 func endpointPairID(a, b Endpoint) string {
@@ -38,20 +41,63 @@ func evidenceOf(d directed) Evidence {
 
 // Reconcile is the online projection. It never mutates neighbor state, so a
 // caller can bind the result to exactly one table generation.
-func Reconcile(snapshot neighbor.Snapshot, inventory Inventory) View {
+//
+// The two-argument form is the stable contract and uses default options (no
+// maintenance retention, identical to the historical behavior). Optional
+// trailing arguments select maintenance retention and accept any of:
+// ReconcileOptions, *ReconcileOptions, a ReconcileOption (for example
+// WithMaintenanceRetention), or a bare time.Duration retention.
+func Reconcile(snapshot neighbor.Snapshot, inventory Inventory, optionArgs ...any) View {
+	opts := ReconcileOptions{}
+	for _, arg := range optionArgs {
+		switch v := arg.(type) {
+		case ReconcileOptions:
+			opts = v
+		case *ReconcileOptions:
+			if v != nil {
+				opts = *v
+			}
+		case ReconcileOption:
+			v(&opts)
+		case time.Duration:
+			opts.MaintenanceRetention = v
+		}
+	}
+	return ReconcileWithOptions(snapshot, inventory, opts)
+}
+
+// ReconcileWithOptions runs the projection with explicit reconciliation
+// options, such as the planned-maintenance retention window.
+func ReconcileWithOptions(snapshot neighbor.Snapshot, inventory Inventory, opts ReconcileOptions) View {
+	return reconcile(snapshot, inventory, normalizeRetention(opts.MaintenanceRetention))
+}
+
+func reconcile(snapshot neighbor.Snapshot, inventory Inventory, retention time.Duration) View {
 	view := View{Generation: snapshot.Generation, At: snapshot.At}
+	now := snapshot.At
 	unknown := map[string]struct{}{}
 	directions := []directed{}
-	for _, entry := range snapshot.ActiveEntries() {
+	for _, entry := range snapshot.Entries {
+		class := classifyEvidence(entry, now, retention)
+		if class == evidenceGone {
+			continue
+		}
 		o := entry.Observation
 		agent, ok := inventory.Agent(o.Agent)
 		if !ok {
+			// A device removed from the inventory (or one of its ports no
+			// longer resolves) can no longer justify any direction; a retained
+			// maintenance link therefore ends immediately.
 			unknown[o.Agent] = struct{}{}
 			continue
 		}
 		local := Endpoint{Chassis: agent.Chassis.Canonical(), Port: agent.CanonicalLocalPort(o.LocalPort), Agent: o.Agent}
 		remote := Endpoint{Chassis: o.Chassis.Canonical(), Port: packetPort(o.Port.Value)}
-		directions = append(directions, directed{local: local, remote: remote, entry: entry, aggregation: o.AggregationID})
+		d := directed{local: local, remote: remote, entry: entry, aggregation: o.AggregationID, held: class == evidenceHeld}
+		if d.held {
+			d.holdUntil = entry.Deadline.Add(retention)
+		}
+		directions = append(directions, d)
 	}
 	for a := range unknown {
 		view.UnknownAgents = append(view.UnknownAgents, a)
@@ -71,6 +117,9 @@ func Reconcile(snapshot neighbor.Snapshot, inventory Inventory) View {
 		a, b := canonicalPair(rows[0].local, rows[0].remote)
 		link := Link{ID: id, A: a, B: b, State: SingleSided, Confidence: 45, Generation: snapshot.Generation}
 		reciprocal := false
+		heldRows := 0
+		liveRows := 0
+		var holdDeadline time.Time
 		aggs := map[string]struct{}{}
 		reasons := map[string]struct{}{}
 		for _, row := range rows {
@@ -78,17 +127,46 @@ func Reconcile(snapshot neighbor.Snapshot, inventory Inventory) View {
 			if row.aggregation != "" {
 				aggs[row.aggregation] = struct{}{}
 			}
+			if row.held {
+				heldRows++
+				if holdDeadline.IsZero() || row.holdUntil.After(holdDeadline) {
+					holdDeadline = row.holdUntil
+				}
+			} else {
+				liveRows++
+			}
 			for _, other := range rows {
 				if row.local.Key() == other.remote.Key() && row.remote.Key() == other.local.Key() {
 					reciprocal = true
 				}
 			}
 		}
-		if reciprocal {
+		switch {
+		case heldRows > 0 && reciprocal:
+			// The bilateral confirmation is preserved through TTL-expired
+			// evidence inside the retention window. The link keeps its id and
+			// evidence and is presented as maintenance rather than removed or
+			// re-created as a new move. A fully bidirectional refresh replaces
+			// every held direction with live evidence and lands in the
+			// Bilateral branch below.
+			link.State = Maintenance
+			link.Confidence = 60
+			deadline := holdDeadline
+			link.MaintenanceUntil = &deadline
+			reasons["maintenance-retention"] = struct{}{}
+		case reciprocal:
 			link.State = Bilateral
 			link.Confidence = 100
-		} else {
+		default:
 			reasons["missing-reverse-observation"] = struct{}{}
+		}
+		// Stale held evidence that does not form a reciprocal pair (the reverse
+		// direction was explicitly withdrawn with TTL=0/withdraw, or its own
+		// retention window elapsed first) must not leave a phantom link: the
+		// maintenance retention ends immediately. Live-only rows still project
+		// through the normal single-sided/conflict rules below.
+		if heldRows > 0 && !reciprocal && liveRows == 0 {
+			continue
 		}
 		if len(incoming[a.Key()]) > 1 || len(incoming[b.Key()]) > 1 {
 			link.State = Conflicted
@@ -140,6 +218,9 @@ func (v View) Validate() error {
 		}
 		if l.State == Bilateral && len(l.Evidence) < 2 {
 			return fmt.Errorf("bilateral link lacks two observations")
+		}
+		if l.State == Maintenance && len(l.Evidence) < 2 {
+			return fmt.Errorf("maintenance link lacks preserved bilateral evidence")
 		}
 	}
 	return nil

@@ -218,3 +218,22 @@ func (c *Client) Explain(ctx context.Context, id string) (topology.Explanation, 
 	}
 	return explanation, nil
 }
+
+// MaintenanceReport is the GET /v1/maintenance payload.
+type MaintenanceReport struct {
+	Retention            string          `json:"retention"`
+	RetentionNanoseconds int64           `json:"retention_nanoseconds"`
+	MaintenanceLinks     []topology.Link `json:"maintenance_links"`
+}
+
+func (c *Client) Maintenance(ctx context.Context) (MaintenanceReport, error) {
+	var envelope response
+	if err := c.do(ctx, http.MethodGet, "/v1/maintenance", nil, &envelope); err != nil {
+		return MaintenanceReport{}, err
+	}
+	var report MaintenanceReport
+	if err := dataInto(envelope, &report); err != nil {
+		return MaintenanceReport{}, err
+	}
+	return report, nil
+}

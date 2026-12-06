@@ -3,23 +3,26 @@ package topology
 import (
 	"fmt"
 	"sort"
+	"time"
 )
 
 type Explanation struct {
-	LinkID         string            `json:"link_id"`
-	State          LinkState         `json:"state"`
-	Summary        string            `json:"summary"`
-	Facts          []string          `json:"facts"`
-	Missing        []string          `json:"missing,omitempty"`
-	Contradictions []string          `json:"contradictions,omitempty"`
-	Sources        map[string]uint64 `json:"sources"`
+	LinkID           string            `json:"link_id"`
+	State            LinkState         `json:"state"`
+	Summary          string            `json:"summary"`
+	Facts            []string          `json:"facts"`
+	Missing          []string          `json:"missing,omitempty"`
+	Contradictions   []string          `json:"contradictions,omitempty"`
+	Sources          map[string]uint64 `json:"sources"`
+	MaintenanceUntil *time.Time        `json:"maintenance_until,omitempty"`
 }
 
 func Explain(link Link) Explanation {
 	explanation := Explanation{
-		LinkID:  link.ID,
-		State:   link.State,
-		Sources: map[string]uint64{},
+		LinkID:           link.ID,
+		State:            link.State,
+		Sources:          map[string]uint64{},
+		MaintenanceUntil: link.MaintenanceUntil,
 	}
 	forward := false
 	reverse := false
@@ -55,6 +58,15 @@ func Explain(link Link) Explanation {
 	switch link.State {
 	case Bilateral:
 		explanation.Summary = "both physical endpoints independently report each other"
+	case Maintenance:
+		if link.MaintenanceUntil != nil {
+			explanation.Summary = fmt.Sprintf(
+				"bidirectionally confirmed link retained during planned maintenance; retention ends at %s unless a bidirectional refresh restores it",
+				link.MaintenanceUntil.UTC().Format(time.RFC3339Nano),
+			)
+		} else {
+			explanation.Summary = "bidirectionally confirmed link retained during planned maintenance"
+		}
 	case SingleSided:
 		explanation.Summary = "only one direction currently has live evidence"
 	case Conflicted:

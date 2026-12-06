@@ -31,6 +31,18 @@ func (r *Report) add(code, object, message, severity string) {
 }
 
 func Audit(snapshot neighbor.Snapshot, view topology.View, inventory topology.Inventory) Report {
+	return AuditWithOptions(snapshot, view, inventory, topology.ReconcileOptions{})
+}
+
+// AuditWithOptions runs the field-level invariant audit with projection
+// options. When maintenance retention is configured, preserved TTL-expired
+// evidence inside the retention window is allowed to justify Maintenance
+// links instead of being flagged as evidence-not-active.
+func AuditWithOptions(snapshot neighbor.Snapshot, view topology.View, inventory topology.Inventory, opts topology.ReconcileOptions) Report {
+	retention := opts.MaintenanceRetention
+	if retention < 0 {
+		retention = 0
+	}
 	report := Report{Generation: snapshot.Generation}
 	report.Checks++
 	if snapshot.Generation != view.Generation {
@@ -72,7 +84,7 @@ func Audit(snapshot neighbor.Snapshot, view topology.View, inventory topology.In
 				report.add("evidence-source-missing", link.ID, evidence.Source, "error")
 				continue
 			}
-			if !entry.ActiveAt(snapshot.At) {
+			if !entry.ActiveAt(snapshot.At) && !topology.WithinMaintenanceHold(entry, snapshot.At, retention) {
 				report.add("evidence-not-active", link.ID, evidence.Source, "error")
 			}
 			if evidence.Sequence != entry.Observation.Sequence {
@@ -92,7 +104,7 @@ func Audit(snapshot neighbor.Snapshot, view topology.View, inventory topology.In
 		}
 	}
 
-	reference := ColdReconcile(snapshot, inventory)
+	reference := ColdReconcileWithOptions(snapshot, inventory, opts)
 	for _, mismatch := range Compare(view, reference) {
 		report.Checks++
 		report.add("oracle-mismatch", mismatch.LinkID,
