@@ -36,6 +36,34 @@ func (i Identity) Validate() error {
 	return nil
 }
 
+// Authority classifies how far a source may be trusted. A primary source owns
+// the switch's live port assignments. A read-only mirror may supplement the
+// same switch's evidence but cannot displace a live primary claim.
+type Authority string
+
+const (
+	AuthorityPrimary Authority = "primary"
+	AuthorityMirror  Authority = "mirror"
+)
+
+// Normalized maps an omitted authority to primary so existing callers keep
+// their original semantics.
+func (a Authority) Normalized() Authority {
+	if a == "" {
+		return AuthorityPrimary
+	}
+	return a
+}
+
+func (a Authority) Validate() error {
+	switch a.Normalized() {
+	case AuthorityPrimary, AuthorityMirror:
+		return nil
+	default:
+		return fmt.Errorf("unknown source authority %q", string(a))
+	}
+}
+
 type Observation struct {
 	Agent           string           `json:"agent"`
 	LocalPort       string           `json:"local_port"`
@@ -44,6 +72,7 @@ type Observation struct {
 	TTL             time.Duration    `json:"ttl"`
 	Sequence        uint64           `json:"sequence"`
 	ReceivedAt      time.Time        `json:"received_at"`
+	Authority       Authority        `json:"authority,omitempty"`
 	SystemName      string           `json:"system_name,omitempty"`
 	PortDescription string           `json:"port_description,omitempty"`
 	AggregationID   string           `json:"aggregation_id,omitempty"`
@@ -65,7 +94,7 @@ func (o Observation) Validate() error {
 	if o.TTL < 0 {
 		return fmt.Errorf("negative ttl")
 	}
-	return nil
+	return o.Authority.Validate()
 }
 
 func (o Observation) RemoteKey() string {

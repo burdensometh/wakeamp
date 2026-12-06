@@ -8,7 +8,10 @@ import (
 	"wakeamp/packet"
 )
 
-var ErrStaleSequence = errors.New("stale observation sequence")
+var (
+	ErrStaleSequence     = errors.New("stale observation sequence")
+	ErrAuthorityMismatch = errors.New("source authority changed for an existing source")
+)
 
 type Change struct {
 	Generation uint64 `json:"generation"`
@@ -42,7 +45,7 @@ func (t *Table) appendChange(c Change) {
 }
 
 func observationsEqual(a, b packet.Observation) bool {
-	return a.SourceKey() == b.SourceKey() && a.RemoteKey() == b.RemoteKey() && a.TTL == b.TTL && a.Sequence == b.Sequence && a.AggregationID == b.AggregationID && a.SystemName == b.SystemName && a.PortDescription == b.PortDescription
+	return a.SourceKey() == b.SourceKey() && a.RemoteKey() == b.RemoteKey() && a.TTL == b.TTL && a.Sequence == b.Sequence && a.Authority.Normalized() == b.Authority.Normalized() && a.AggregationID == b.AggregationID && a.SystemName == b.SystemName && a.PortDescription == b.PortDescription
 }
 
 func (t *Table) Apply(o packet.Observation) (ApplyResult, error) {
@@ -56,6 +59,13 @@ func (t *Table) Apply(o packet.Observation) (ApplyResult, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	prev, exists := t.entries[key]
+	// A source's authority is a property of how it was declared, not of the
+	// frame that arrived last. Re-labelling it mid-stream would let a mirror
+	// claim primary weight (or silently demote a healthy primary), so the
+	// durable class wins and the conflicting frame is refused.
+	if exists && o.Authority.Normalized() != prev.AuthorityClass() {
+		return ApplyResult{Key: key, Generation: t.generation, Ignored: true, Reason: "authority-mismatch", Previous: cloneEntry(prev), Current: cloneEntry(prev)}, ErrAuthorityMismatch
+	}
 	if exists && o.Sequence < prev.Observation.Sequence {
 		return ApplyResult{Key: key, Generation: t.generation, Ignored: true, Reason: "stale-sequence", Previous: cloneEntry(prev), Current: cloneEntry(prev)}, ErrStaleSequence
 	}

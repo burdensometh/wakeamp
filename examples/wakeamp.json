@@ -5,7 +5,8 @@
   "inventory": {
     "agents": {
       "leaf-a": {"chassis":{"subtype":7,"value":"leaf-a"},"port_aliases":{"ethernet1":["eth1","Et1","Interface Ethernet1"]}},
-      "leaf-b": {"chassis":{"subtype":7,"value":"leaf-b"},"port_aliases":{"ethernet9":["eth9","Et9"]}}
+      "leaf-b": {"chassis":{"subtype":7,"value":"leaf-b"},"port_aliases":{"ethernet9":["eth9","Et9"]}},
+      "leaf-a-mirror": {"authority":"mirror","mirror_of":"leaf-a"}
     }
   }
 }

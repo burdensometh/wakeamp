@@ -98,6 +98,20 @@ func (s *Service) ApplyObservation(o packet.Observation) (neighbor.ApplyResult, 
 	return s.applyLocked(o)
 }
 func (s *Service) applyLocked(o packet.Observation) (neighbor.ApplyResult, error) {
+	// The inventory is the declaration of record for source authority. Fill an
+	// omitted class from it before the observation becomes durable state, so a
+	// replay never has to guess whether a row came from a primary or a mirror.
+	if o.Authority == "" {
+		if agent, ok := s.inventory.Agent(o.Agent); ok {
+			o.Authority = packet.Authority(agent.SourceAuthority())
+		}
+	} else if agent, ok := s.inventory.Agent(o.Agent); ok && agent.Authority != "" {
+		// The manifest is the record of authority. An observation cannot
+		// promote a declared mirror to primary (or demote a primary).
+		if o.Authority.Normalized() != packet.Authority(agent.SourceAuthority()) {
+			return neighbor.ApplyResult{}, fmt.Errorf("source %s declared %s but observation claims %s", o.Agent, agent.SourceAuthority(), o.Authority.Normalized())
+		}
+	}
 	event := state.Event{Kind: state.Observe, Observation: &o, At: o.ReceivedAt}
 	batch := state.Batch{ID: fmt.Sprintf("obs-%s-%d-%s", o.SourceKey(), o.Sequence, shortDigest(o.FrameDigest)), Events: []state.Event{event}, CommittedAt: s.clock.Now()}
 	before := s.table.Generation()

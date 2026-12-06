@@ -12,6 +12,8 @@ type LinkQuery struct {
 	Chassis      string
 	Aggregation  string
 	Reason       string
+	Basis        EvidenceBasis
+	Authority    Authority
 	MinimumTrust int
 }
 
@@ -19,8 +21,23 @@ func (q LinkQuery) Match(link Link) bool {
 	if q.State != "" && link.State != q.State {
 		return false
 	}
+	if q.Basis != "" && link.Basis != q.Basis {
+		return false
+	}
 	if q.MinimumTrust > 0 && link.Confidence < q.MinimumTrust {
 		return false
+	}
+	if q.Authority != "" {
+		found := false
+		for _, evidence := range link.Evidence {
+			if evidence.Authority == q.Authority {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
 	}
 	if q.Aggregation != "" && link.AggregationID != q.Aggregation {
 		return false
@@ -62,29 +79,36 @@ func (v View) Query(q LinkQuery) []Link {
 }
 
 type ViewStatistics struct {
-	Generation       uint64            `json:"generation"`
-	At               time.Time         `json:"at"`
-	Links            int               `json:"links"`
-	States           map[LinkState]int `json:"states"`
-	Aggregations     int               `json:"aggregations"`
-	Evidence         int               `json:"evidence"`
-	UniqueEndpoints  int               `json:"unique_endpoints"`
-	UnknownAgents    int               `json:"unknown_agents"`
-	EarliestDeadline *time.Time        `json:"earliest_deadline,omitempty"`
+	Generation       uint64                `json:"generation"`
+	At               time.Time             `json:"at"`
+	Links            int                   `json:"links"`
+	States           map[LinkState]int     `json:"states"`
+	Bases            map[EvidenceBasis]int `json:"bases"`
+	Aggregations     int                   `json:"aggregations"`
+	Evidence         int                   `json:"evidence"`
+	EvidenceBySource map[Authority]int     `json:"evidence_by_source"`
+	Suppressed       int                   `json:"suppressed_evidence"`
+	UniqueEndpoints  int                   `json:"unique_endpoints"`
+	UnknownAgents    int                   `json:"unknown_agents"`
+	EarliestDeadline *time.Time            `json:"earliest_deadline,omitempty"`
 }
 
 func (v View) Statistics() ViewStatistics {
 	stats := ViewStatistics{
-		Generation:    v.Generation,
-		At:            v.At,
-		Links:         len(v.Links),
-		States:        map[LinkState]int{},
-		UnknownAgents: len(v.UnknownAgents),
+		Generation:       v.Generation,
+		At:               v.At,
+		Links:            len(v.Links),
+		States:           map[LinkState]int{},
+		Bases:            map[EvidenceBasis]int{},
+		EvidenceBySource: map[Authority]int{},
+		Suppressed:       len(v.Suppressed),
+		UnknownAgents:    len(v.UnknownAgents),
 	}
 	endpoints := map[string]struct{}{}
 	aggregations := map[string]struct{}{}
 	for _, link := range v.Links {
 		stats.States[link.State]++
+		stats.Bases[link.Basis]++
 		stats.Evidence += len(link.Evidence)
 		endpoints[link.A.Key()] = struct{}{}
 		endpoints[link.B.Key()] = struct{}{}
@@ -92,6 +116,7 @@ func (v View) Statistics() ViewStatistics {
 			aggregations[link.AggregationID] = struct{}{}
 		}
 		for _, evidence := range link.Evidence {
+			stats.EvidenceBySource[evidence.Authority]++
 			deadline := evidence.Deadline
 			if stats.EarliestDeadline == nil || deadline.Before(*stats.EarliestDeadline) {
 				stats.EarliestDeadline = &deadline

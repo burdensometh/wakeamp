@@ -7,13 +7,21 @@ import (
 	"sort"
 	"strings"
 	"wakeamp/neighbor"
+	"wakeamp/packet"
 )
 
-type directed struct {
-	local       Endpoint
-	remote      Endpoint
-	entry       neighbor.Entry
-	aggregation string
+type direction struct {
+	local     Endpoint
+	remote    Endpoint
+	entry     neighbor.Entry
+	authority Authority
+}
+
+type suppression struct {
+	entry      neighbor.Entry
+	local      Endpoint
+	remote     Endpoint
+	overridden string
 }
 
 func endpointPairID(a, b Endpoint) string {
@@ -32,16 +40,65 @@ func canonicalPair(a, b Endpoint) (Endpoint, Endpoint) {
 	return b, a
 }
 
-func evidenceOf(d directed) Evidence {
-	return Evidence{Source: d.entry.Key(), Local: d.local, Remote: d.remote, Sequence: d.entry.Observation.Sequence, ObservedAt: d.entry.Observation.ReceivedAt, Deadline: d.entry.Deadline, AggregationID: d.aggregation, FrameDigest: d.entry.Observation.FrameDigest}
+func evidenceOf(d direction) Evidence {
+	return Evidence{
+		Source:        d.entry.Key(),
+		Authority:     d.authority,
+		Local:         d.local,
+		Remote:        d.remote,
+		Sequence:      d.entry.Observation.Sequence,
+		ObservedAt:    d.entry.Observation.ReceivedAt,
+		Deadline:      d.entry.Deadline,
+		AggregationID: d.entry.Observation.AggregationID,
+		FrameDigest:   d.entry.Observation.FrameDigest,
+	}
 }
 
-// Reconcile is the online projection. It never mutates neighbor state, so a
-// caller can bind the result to exactly one table generation.
-func Reconcile(snapshot neighbor.Snapshot, inventory Inventory) View {
-	view := View{Generation: snapshot.Generation, At: snapshot.At}
+func basisFor(primary, mirror bool) EvidenceBasis {
+	switch {
+	case primary && mirror:
+		return BasisMixed
+	case primary:
+		return BasisPrimary
+	default:
+		return BasisMirror
+	}
+}
+
+// disagreed reports whether a mirror claim conflicts with a live primary set.
+// A mirror is suppressed only when the primary set exists and does not contain
+// the claim; an empty set leaves the mirror free to add evidence.
+func disagreed(primarySet map[string]string, claim string) (string, bool) {
+	if len(primarySet) == 0 {
+		return "", false
+	}
+	if _, ok := primarySet[claim]; ok {
+		return "", false
+	}
+	winner := ""
+	for _, source := range primarySet {
+		if winner == "" || source < winner {
+			winner = source
+		}
+	}
+	return winner, true
+}
+
+// resolveDirections walks live observations and resolves each source to a
+// physical local endpoint. Primary claims are collected first so mirror claims
+// that contradict a live primary port assignment can be suppressed instead of
+// silently competing with it.
+func resolveDirections(snapshot neighbor.Snapshot, inventory Inventory) ([]direction, []suppression, []string) {
 	unknown := map[string]struct{}{}
-	directions := []directed{}
+	type resolved struct {
+		entry     neighbor.Entry
+		local     Endpoint
+		remote    Endpoint
+		authority Authority
+	}
+	var rows []resolved
+	primaryRemotes := map[string]map[string]string{} // local endpoint -> remote key -> winning source
+	primaryLocals := map[string]map[string]string{}  // remote key -> local endpoint -> winning source
 	for _, entry := range snapshot.ActiveEntries() {
 		o := entry.Observation
 		agent, ok := inventory.Agent(o.Agent)
@@ -51,13 +108,82 @@ func Reconcile(snapshot neighbor.Snapshot, inventory Inventory) View {
 		}
 		local := Endpoint{Chassis: agent.Chassis.Canonical(), Port: agent.CanonicalLocalPort(o.LocalPort), Agent: o.Agent}
 		remote := Endpoint{Chassis: o.Chassis.Canonical(), Port: packetPort(o.Port.Value)}
-		directions = append(directions, directed{local: local, remote: remote, entry: entry, aggregation: o.AggregationID})
+		authority := agent.SourceAuthority()
+		// The inventory is the declaration of record. An observation may carry
+		// an authority tag too; use it only when the inventory does not declare
+		// one explicitly.
+		if agent.Authority == "" && o.Authority.Normalized() == packet.AuthorityMirror {
+			authority = AuthorityMirror
+		}
+		rows = append(rows, resolved{entry: entry, local: local, remote: remote, authority: authority})
+		if authority == AuthorityPrimary {
+			if primaryRemotes[local.Key()] == nil {
+				primaryRemotes[local.Key()] = map[string]string{}
+			}
+			if existing, ok := primaryRemotes[local.Key()][remote.Key()]; !ok || entry.Key() < existing {
+				primaryRemotes[local.Key()][remote.Key()] = entry.Key()
+			}
+			if primaryLocals[remote.Key()] == nil {
+				primaryLocals[remote.Key()] = map[string]string{}
+			}
+			if existing, ok := primaryLocals[remote.Key()][local.Key()]; !ok || entry.Key() < existing {
+				primaryLocals[remote.Key()][local.Key()] = entry.Key()
+			}
+		}
 	}
+	kept := make([]direction, 0, len(rows))
+	var suppressed []suppression
+	for _, row := range rows {
+		if row.authority == AuthorityMirror {
+			if winner, ok := disagreed(primaryRemotes[row.local.Key()], row.remote.Key()); ok {
+				suppressed = append(suppressed, suppression{entry: row.entry, local: row.local, remote: row.remote, overridden: winner})
+				continue
+			}
+			// A mirror also may not re-home a remote endpoint that a primary
+			// source already attributes to a different local port.
+			if winner, ok := disagreed(primaryLocals[row.remote.Key()], row.local.Key()); ok {
+				suppressed = append(suppressed, suppression{entry: row.entry, local: row.local, remote: row.remote, overridden: winner})
+				continue
+			}
+		}
+		kept = append(kept, direction{local: row.local, remote: row.remote, entry: row.entry, authority: row.authority})
+	}
+	agents := make([]string, 0, len(unknown))
 	for a := range unknown {
-		view.UnknownAgents = append(view.UnknownAgents, a)
+		agents = append(agents, a)
 	}
-	sort.Strings(view.UnknownAgents)
-	byPair := map[string][]directed{}
+	sort.Strings(agents)
+	return kept, suppressed, agents
+}
+
+// Reconcile is the online projection. It never mutates neighbor state, so a
+// caller can bind the result to exactly one table generation.
+func Reconcile(snapshot neighbor.Snapshot, inventory Inventory) View {
+	view := View{Generation: snapshot.Generation, At: snapshot.At}
+	directions, suppressed, unknownAgents := resolveDirections(snapshot, inventory)
+	view.UnknownAgents = unknownAgents
+	for _, s := range suppressed {
+		view.Suppressed = append(view.Suppressed, SuppressedEvidence{
+			Evidence: Evidence{
+				Source:        s.entry.Key(),
+				Authority:     AuthorityMirror,
+				Local:         s.local,
+				Remote:        s.remote,
+				Sequence:      s.entry.Observation.Sequence,
+				ObservedAt:    s.entry.Observation.ReceivedAt,
+				Deadline:      s.entry.Deadline,
+				AggregationID: s.entry.Observation.AggregationID,
+				FrameDigest:   s.entry.Observation.FrameDigest,
+			},
+			Reason:       "mirror-cannot-override-primary-port-attribution",
+			OverriddenBy: s.overridden,
+		})
+	}
+	sort.Slice(view.Suppressed, func(i, j int) bool {
+		return view.Suppressed[i].Evidence.Source < view.Suppressed[j].Evidence.Source
+	})
+
+	byPair := map[string][]direction{}
 	incoming := map[string]map[string]struct{}{}
 	for _, d := range directions {
 		id := endpointPairID(d.local, d.remote)
@@ -73,10 +199,29 @@ func Reconcile(snapshot neighbor.Snapshot, inventory Inventory) View {
 		reciprocal := false
 		aggs := map[string]struct{}{}
 		reasons := map[string]struct{}{}
+		primaryForward := false
+		primaryReverse := false
+		mirrorUsed := false
+		primaryUsed := false
 		for _, row := range rows {
 			link.Evidence = append(link.Evidence, evidenceOf(row))
-			if row.aggregation != "" {
-				aggs[row.aggregation] = struct{}{}
+			if row.authority == AuthorityMirror {
+				mirrorUsed = true
+			} else {
+				primaryUsed = true
+			}
+			if row.aggregationID() != "" {
+				aggs[row.entry.Observation.AggregationID] = struct{}{}
+			}
+			if row.local.Key() == a.Key() && row.remote.Key() == b.Key() {
+				if row.authority == AuthorityPrimary {
+					primaryForward = true
+				}
+			}
+			if row.local.Key() == b.Key() && row.remote.Key() == a.Key() {
+				if row.authority == AuthorityPrimary {
+					primaryReverse = true
+				}
 			}
 			for _, other := range rows {
 				if row.local.Key() == other.remote.Key() && row.remote.Key() == other.local.Key() {
@@ -84,10 +229,20 @@ func Reconcile(snapshot neighbor.Snapshot, inventory Inventory) View {
 				}
 			}
 		}
-		if reciprocal {
+		link.Basis = basisFor(primaryUsed, mirrorUsed)
+		switch {
+		case reciprocal && primaryForward && primaryReverse:
 			link.State = Bilateral
 			link.Confidence = 100
-		} else {
+		case reciprocal:
+			link.State = PendingConfirmation
+			link.Confidence = 60
+			reasons["awaiting-primary-confirmation"] = struct{}{}
+		case !primaryUsed:
+			link.State = PendingConfirmation
+			link.Confidence = 35
+			reasons["mirror-only-evidence"] = struct{}{}
+		default:
 			reasons["missing-reverse-observation"] = struct{}{}
 		}
 		if len(incoming[a.Key()]) > 1 || len(incoming[b.Key()]) > 1 {
@@ -96,8 +251,8 @@ func Reconcile(snapshot neighbor.Snapshot, inventory Inventory) View {
 			reasons["endpoint-observed-from-multiple-ports"] = struct{}{}
 		}
 		if len(aggs) == 1 {
-			for a := range aggs {
-				link.AggregationID = a
+			for ag := range aggs {
+				link.AggregationID = ag
 			}
 		} else if len(aggs) > 1 {
 			link.State = Conflicted
@@ -114,6 +269,8 @@ func Reconcile(snapshot neighbor.Snapshot, inventory Inventory) View {
 	SortLinks(view.Links)
 	return view
 }
+
+func (d direction) aggregationID() string { return d.entry.Observation.AggregationID }
 
 func packetPort(value string) string { return strings.ToLower(strings.TrimSpace(value)) }
 
@@ -138,8 +295,25 @@ func (v View) Validate() error {
 		if len(l.Evidence) == 0 {
 			return fmt.Errorf("link %s has no evidence", l.ID)
 		}
+		primary, mirror := false, false
+		for _, evidence := range l.Evidence {
+			switch evidence.Authority {
+			case AuthorityPrimary:
+				primary = true
+			case AuthorityMirror:
+				mirror = true
+			default:
+				return fmt.Errorf("link %s has evidence with unknown authority %q", l.ID, evidence.Authority)
+			}
+		}
+		if got := basisFor(primary, mirror); l.Basis != got {
+			return fmt.Errorf("link %s basis %q does not match evidence %q", l.ID, l.Basis, got)
+		}
 		if l.State == Bilateral && len(l.Evidence) < 2 {
 			return fmt.Errorf("bilateral link lacks two observations")
+		}
+		if l.State == PendingConfirmation && !mirror {
+			return fmt.Errorf("pending link %s lacks mirror evidence", l.ID)
 		}
 	}
 	return nil
@@ -183,7 +357,7 @@ func Diff(before, after View) []LinkChange {
 		case !bok:
 			aa := a
 			out = append(out, LinkChange{Kind: "removed", Before: &aa})
-		case a.State != b.State || a.Confidence != b.Confidence || a.AggregationID != b.AggregationID || len(a.Evidence) != len(b.Evidence):
+		case a.State != b.State || a.Confidence != b.Confidence || a.Basis != b.Basis || a.AggregationID != b.AggregationID || len(a.Evidence) != len(b.Evidence):
 			aa, bb := a, b
 			out = append(out, LinkChange{Kind: "changed", Before: &aa, After: &bb})
 		}

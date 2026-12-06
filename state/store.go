@@ -57,7 +57,7 @@ func applyEvent(t *neighbor.Table, e Event) error {
 			return errors.New("observe event missing observation")
 		}
 		_, err := t.Apply(*e.Observation)
-		if errors.Is(err, neighbor.ErrStaleSequence) {
+		if errors.Is(err, neighbor.ErrStaleSequence) || errors.Is(err, neighbor.ErrAuthorityMismatch) {
 			return nil
 		}
 		return err

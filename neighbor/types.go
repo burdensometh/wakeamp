@@ -27,6 +27,10 @@ type Entry struct {
 
 func (e Entry) Key() string                 { return e.Observation.SourceKey() }
 func (e Entry) ActiveAt(now time.Time) bool { return e.Status == Active && now.Before(e.Deadline) }
+func (e Entry) AuthorityClass() packet.Authority {
+	return e.Observation.Authority.Normalized()
+}
+func (e Entry) IsPrimary() bool { return e.AuthorityClass() == packet.AuthorityPrimary }
 
 type ApplyResult struct {
 	Key        string `json:"key"`

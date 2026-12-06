@@ -13,6 +13,7 @@ import (
 	"wakeamp"
 	"wakeamp/packet"
 	"wakeamp/state"
+	"wakeamp/topology"
 )
 
 type Server struct {
@@ -86,6 +87,21 @@ func (s *Server) neighbors(w http.ResponseWriter, r *http.Request) {
 }
 func (s *Server) links(w http.ResponseWriter, r *http.Request) {
 	view := s.service.View()
+	query := r.URL.Query()
+	q := topology.LinkQuery{
+		State:     topology.LinkState(query.Get("state")),
+		Basis:     topology.EvidenceBasis(query.Get("basis")),
+		Authority: topology.Authority(query.Get("authority")),
+		Agent:     query.Get("agent"),
+		Chassis:   query.Get("chassis"),
+	}
+	if q.State != "" || q.Basis != "" || q.Authority != "" || q.Agent != "" || q.Chassis != "" {
+		links := view.Query(q)
+		filtered := view
+		filtered.Links = links
+		writeJSON(w, 200, response{OK: true, Generation: view.Generation, Data: filtered})
+		return
+	}
 	writeJSON(w, 200, response{OK: true, Generation: view.Generation, Data: view})
 }
 func (s *Server) diff(w http.ResponseWriter, r *http.Request) {

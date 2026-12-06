@@ -42,6 +42,9 @@ func remoteEvidence(view View) map[string][]Link {
 	return out
 }
 
+// trustedLink returns the unique bilateral link. A pending-confirmation link
+// (mirror-only evidence) is deliberately not trusted, so a mirror can keep an
+// old location visible but can never confirm a move on its own.
 func trustedLink(links []Link) (Link, bool) {
 	var trusted []Link
 	for _, link := range links {

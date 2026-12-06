@@ -64,7 +64,25 @@ func Audit(snapshot neighbor.Snapshot, view topology.View, inventory topology.In
 				"error",
 			)
 		}
+		if link.State == topology.Bilateral && link.Basis == topology.BasisMirror {
+			report.add("bilateral-mirror-only", link.ID,
+				"bilateral link rests on mirror evidence alone", "error")
+		}
+		if link.State == topology.PendingConfirmation {
+			report.Checks++
+			hasMirror := false
+			for _, evidence := range link.Evidence {
+				if evidence.Authority == topology.AuthorityMirror {
+					hasMirror = true
+				}
+			}
+			if !hasMirror {
+				report.add("pending-without-mirror", link.ID,
+					"pending-confirmation link has no mirror evidence", "error")
+			}
+		}
 		directions := map[string]struct{}{}
+		primaryDirections := map[string]struct{}{}
 		for _, evidence := range link.Evidence {
 			report.Checks++
 			entry, ok := entries[evidence.Source]
@@ -78,7 +96,14 @@ func Audit(snapshot neighbor.Snapshot, view topology.View, inventory topology.In
 			if evidence.Sequence != entry.Observation.Sequence {
 				report.add("evidence-sequence-mismatch", link.ID, evidence.Source, "error")
 			}
+			if string(evidence.Authority) != string(entry.AuthorityClass()) {
+				report.add("evidence-authority-mismatch", link.ID,
+					fmt.Sprintf("evidence=%s entry=%s", evidence.Authority, entry.AuthorityClass()), "error")
+			}
 			directions[evidence.Local.Key()+"->"+evidence.Remote.Key()] = struct{}{}
+			if evidence.Authority == topology.AuthorityPrimary {
+				primaryDirections[evidence.Local.Key()+"->"+evidence.Remote.Key()] = struct{}{}
+			}
 		}
 		if link.State == topology.Bilateral {
 			forward := link.A.Key() + "->" + link.B.Key()
@@ -88,6 +113,12 @@ func Audit(snapshot neighbor.Snapshot, view topology.View, inventory topology.In
 			}
 			if _, ok := directions[reverse]; !ok {
 				report.add("bilateral-missing-reverse", link.ID, reverse, "error")
+			}
+			if _, ok := primaryDirections[forward]; !ok {
+				report.add("bilateral-primary-missing-forward", link.ID, forward, "error")
+			}
+			if _, ok := primaryDirections[reverse]; !ok {
+				report.add("bilateral-primary-missing-reverse", link.ID, reverse, "error")
 			}
 		}
 	}
