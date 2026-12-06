@@ -84,6 +84,9 @@ func (v View) DOT() string {
 		case Conflicted:
 			style = "bold"
 			color = "#b42318"
+		case Suppressed:
+			style = "dotted"
+			color = "#8a8f98"
 		}
 		label := fmt.Sprintf("%s %d%%", link.ID, link.Confidence)
 		if link.AggregationID != "" {

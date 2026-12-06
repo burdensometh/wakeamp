@@ -218,3 +218,54 @@ func (c *Client) Explain(ctx context.Context, id string) (topology.Explanation, 
 	}
 	return explanation, nil
 }
+
+type adjudicationInput struct {
+	RemoteKey    string `json:"remote_key"`
+	WinnerSource string `json:"winner_source"`
+	LoserSource  string `json:"loser_source"`
+	Operator     string `json:"operator"`
+	Note         string `json:"note"`
+}
+
+// ConflictCandidate mirrors the service conflict projection.
+type ConflictCandidate struct {
+	RemoteKey string                 `json:"remote_key"`
+	Claims    []topology.RemoteClaim `json:"claims"`
+}
+
+func (c *Client) Conflicts(ctx context.Context) ([]ConflictCandidate, error) {
+	var envelope response
+	if err := c.do(ctx, http.MethodGet, "/v1/conflicts", nil, &envelope); err != nil {
+		return nil, err
+	}
+	var out []ConflictCandidate
+	if err := dataInto(envelope, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *Client) Adjudications(ctx context.Context) ([]topology.AdjudicationStatus, error) {
+	var envelope response
+	if err := c.do(ctx, http.MethodGet, "/v1/adjudications", nil, &envelope); err != nil {
+		return nil, err
+	}
+	var out []topology.AdjudicationStatus
+	if err := dataInto(envelope, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *Client) RecordAdjudication(ctx context.Context, remoteKey, winnerSource, loserSource, operator, note string) (topology.Adjudication, error) {
+	var envelope response
+	input := adjudicationInput{RemoteKey: remoteKey, WinnerSource: winnerSource, LoserSource: loserSource, Operator: operator, Note: note}
+	if err := c.do(ctx, http.MethodPost, "/v1/adjudications", input, &envelope); err != nil {
+		return topology.Adjudication{}, err
+	}
+	var ruling topology.Adjudication
+	if err := dataInto(envelope, &ruling); err != nil {
+		return topology.Adjudication{}, err
+	}
+	return ruling, nil
+}

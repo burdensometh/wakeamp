@@ -19,8 +19,8 @@ func TestOracleMatchesOnline(t *testing.T) {
 	}
 	inv := topology.Inventory{Agents: map[string]topology.Agent{"a": {Chassis: packet.Identity{Subtype: 7, Value: "a"}}, "b": {Chassis: packet.Identity{Subtype: 7, Value: "b"}}}}
 	snap := table.Snapshot(at.Add(time.Second))
-	online := topology.Reconcile(snap, inv)
-	if diff := Compare(online, ColdReconcile(snap, inv)); len(diff) != 0 {
+	online := topology.Reconcile(snap, inv, nil)
+	if diff := Compare(online, ColdReconcile(snap, inv, nil)); len(diff) != 0 {
 		t.Fatalf("oracle differs %#v", diff)
 	}
 }
@@ -40,6 +40,6 @@ func BenchmarkLargeFabricReconcile(b *testing.B) {
 	snap := table.Snapshot(at)
 	b.ResetTimer()
 	for n := 0; n < b.N; n++ {
-		_ = topology.Reconcile(snap, inv)
+		_ = topology.Reconcile(snap, inv, nil)
 	}
 }

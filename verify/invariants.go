@@ -30,7 +30,7 @@ func (r *Report) add(code, object, message, severity string) {
 	})
 }
 
-func Audit(snapshot neighbor.Snapshot, view topology.View, inventory topology.Inventory) Report {
+func Audit(snapshot neighbor.Snapshot, view topology.View, inventory topology.Inventory, adjudications []topology.Adjudication) Report {
 	report := Report{Generation: snapshot.Generation}
 	report.Checks++
 	if snapshot.Generation != view.Generation {
@@ -78,6 +78,16 @@ func Audit(snapshot neighbor.Snapshot, view topology.View, inventory topology.In
 			if evidence.Sequence != entry.Observation.Sequence {
 				report.add("evidence-sequence-mismatch", link.ID, evidence.Source, "error")
 			}
+			// Suppressed evidence is retained, never deleted: it must still
+			// name a live entry, and only a recorded adjudication may mark it.
+			if evidence.Suppressed {
+				if link.Adjudication == nil {
+					report.add("suppressed-without-adjudication", link.ID, evidence.Source, "error")
+				}
+				if link.State != topology.Suppressed {
+					report.add("suppressed-evidence-on-non-suppressed-link", link.ID, evidence.Source, "error")
+				}
+			}
 			directions[evidence.Local.Key()+"->"+evidence.Remote.Key()] = struct{}{}
 		}
 		if link.State == topology.Bilateral {
@@ -90,9 +100,55 @@ func Audit(snapshot neighbor.Snapshot, view topology.View, inventory topology.In
 				report.add("bilateral-missing-reverse", link.ID, reverse, "error")
 			}
 		}
+		if link.State == topology.Suppressed {
+			report.Checks++
+			if link.Adjudication == nil {
+				report.add("suppressed-link-unadjudicated", link.ID, "state=suppressed but no adjudication", "error")
+			}
+		}
 	}
 
-	reference := ColdReconcile(snapshot, inventory)
+	// Every recorded ruling must appear in the view's derived statuses, and an
+	// active ruling must resolve to exactly one winner and one suppressed link.
+	statuses := topology.EvaluateAdjudicationsForAudit(adjudications, snapshot, inventory)
+	reported := map[string]topology.AdjudicationStatus{}
+	for _, status := range view.Adjudications {
+		reported[status.Adjudication.ID] = status
+	}
+	for _, ruling := range adjudications {
+		report.Checks++
+		status, ok := reported[ruling.ID]
+		if !ok {
+			report.add("adjudication-not-projected", ruling.ID, ruling.Remote.Key(), "error")
+			continue
+		}
+		expected := statuses[ruling.ID]
+		if status.State != expected.State {
+			report.add("adjudication-state-mismatch", ruling.ID,
+				fmt.Sprintf("view=%s derived=%s", status.State, expected.State), "error")
+		}
+		if status.State == topology.AdjudicationActive {
+			winnerLinks, suppressedLinks := 0, 0
+			for _, link := range view.Links {
+				if link.Adjudication == nil || link.Adjudication.ID != ruling.ID {
+					continue
+				}
+				if link.State == topology.Suppressed {
+					suppressedLinks++
+				} else {
+					winnerLinks++
+				}
+			}
+			if winnerLinks != 1 {
+				report.add("adjudication-winner-count", ruling.ID, fmt.Sprintf("winner links=%d", winnerLinks), "error")
+			}
+			if suppressedLinks != 1 {
+				report.add("adjudication-suppressed-count", ruling.ID, fmt.Sprintf("suppressed links=%d", suppressedLinks), "error")
+			}
+		}
+	}
+
+	reference := ColdReconcile(snapshot, inventory, adjudications)
 	for _, mismatch := range Compare(view, reference) {
 		report.Checks++
 		report.add("oracle-mismatch", mismatch.LinkID,

@@ -12,7 +12,9 @@ import (
 
 // ColdReconcile deliberately does not call topology.Reconcile. It is slower
 // and straightforward, which makes it suitable as an independent reference.
-func ColdReconcile(s neighbor.Snapshot, inventory topology.Inventory) topology.View {
+// Adjudication projection is a shared pure helper: the evaluation rules are
+// part of the domain contract rather than a reconciliation implementation.
+func ColdReconcile(s neighbor.Snapshot, inventory topology.Inventory, adjudications []topology.Adjudication) topology.View {
 	type arc struct {
 		local, remote topology.Endpoint
 		entry         neighbor.Entry
@@ -79,12 +81,12 @@ func ColdReconcile(s neighbor.Snapshot, inventory topology.Inventory) topology.V
 			link.State = topology.Bilateral
 			link.Confidence = 100
 		} else {
-			link.Reasons = append(link.Reasons, "missing-reverse-observation")
+			link.Reasons = append(link.Reasons, topology.ReasonMissingReverse)
 		}
 		if incoming(left.Key()) > 1 || incoming(right.Key()) > 1 {
 			link.State = topology.Conflicted
 			link.Confidence = 20
-			link.Reasons = append(link.Reasons, "endpoint-observed-from-multiple-ports")
+			link.Reasons = append(link.Reasons, topology.ReasonEndpointObservedMultiple)
 		}
 		if len(aggs) == 1 {
 			for x := range aggs {
@@ -93,13 +95,14 @@ func ColdReconcile(s neighbor.Snapshot, inventory topology.Inventory) topology.V
 		} else if len(aggs) > 1 {
 			link.State = topology.Conflicted
 			link.Confidence = 15
-			link.Reasons = append(link.Reasons, "aggregation-id-mismatch")
+			link.Reasons = append(link.Reasons, topology.ReasonAggregationMismatch)
 		}
 		sort.Strings(link.Reasons)
 		sort.Slice(link.Evidence, func(i, j int) bool { return link.Evidence[i].Source < link.Evidence[j].Source })
 		view.Links = append(view.Links, link)
 	}
 	topology.SortLinks(view.Links)
+	topology.ApplyAdjudicationsForVerify(&view, adjudications, s, inventory)
 	return view
 }
 
@@ -151,11 +154,36 @@ func Compare(online, reference topology.View) []Mismatch {
 		if len(o.Evidence) != len(r.Evidence) {
 			out = append(out, Mismatch{LinkID: id, Field: "evidence_count", Online: len(o.Evidence), Reference: len(r.Evidence)})
 		}
+		if suppressedCount(o) != suppressedCount(r) {
+			out = append(out, Mismatch{LinkID: id, Field: "suppressed_count", Online: suppressedCount(o), Reference: suppressedCount(r)})
+		}
+		if linkAdjudicationID(o) != linkAdjudicationID(r) {
+			out = append(out, Mismatch{LinkID: id, Field: "adjudication_id", Online: linkAdjudicationID(o), Reference: linkAdjudicationID(r)})
+		}
 	}
 	return out
 }
 
-func Check(snapshot neighbor.Snapshot, view topology.View, inventory topology.Inventory) error {
+func suppressedCount(link topology.Link) int {
+	n := 0
+	for _, ev := range link.Evidence {
+		if ev.Suppressed {
+			n++
+		}
+	}
+	return n
+}
+
+func linkAdjudicationID(link topology.Link) string {
+	if link.Adjudication == nil {
+		return ""
+	}
+	return link.Adjudication.ID
+}
+
+// Check verifies the online view against the independent cold reference. The
+// same recorded adjudications are handed to both implementations.
+func Check(snapshot neighbor.Snapshot, view topology.View, inventory topology.Inventory, adjudications []topology.Adjudication) error {
 	if snapshot.Generation != view.Generation {
 		return fmt.Errorf("generation mismatch")
 	}
@@ -165,7 +193,7 @@ func Check(snapshot neighbor.Snapshot, view topology.View, inventory topology.In
 	if err := view.Validate(); err != nil {
 		return err
 	}
-	if mismatches := Compare(view, ColdReconcile(snapshot, inventory)); len(mismatches) > 0 {
+	if mismatches := Compare(view, ColdReconcile(snapshot, inventory, adjudications)); len(mismatches) > 0 {
 		return fmt.Errorf("%d oracle mismatches, first=%s/%s", len(mismatches), mismatches[0].LinkID, mismatches[0].Field)
 	}
 	return nil

@@ -37,8 +37,10 @@ func evidenceOf(d directed) Evidence {
 }
 
 // Reconcile is the online projection. It never mutates neighbor state, so a
-// caller can bind the result to exactly one table generation.
-func Reconcile(snapshot neighbor.Snapshot, inventory Inventory) View {
+// caller can bind the result to exactly one table generation. Recorded
+// adjudications are operator annotations: active ones resolve their conflict
+// while preserving the losing evidence as suppressed.
+func Reconcile(snapshot neighbor.Snapshot, inventory Inventory, adjudications []Adjudication) View {
 	view := View{Generation: snapshot.Generation, At: snapshot.At}
 	unknown := map[string]struct{}{}
 	directions := []directed{}
@@ -88,12 +90,12 @@ func Reconcile(snapshot neighbor.Snapshot, inventory Inventory) View {
 			link.State = Bilateral
 			link.Confidence = 100
 		} else {
-			reasons["missing-reverse-observation"] = struct{}{}
+			reasons[ReasonMissingReverse] = struct{}{}
 		}
 		if len(incoming[a.Key()]) > 1 || len(incoming[b.Key()]) > 1 {
 			link.State = Conflicted
 			link.Confidence = 20
-			reasons["endpoint-observed-from-multiple-ports"] = struct{}{}
+			reasons[ReasonEndpointObservedMultiple] = struct{}{}
 		}
 		if len(aggs) == 1 {
 			for a := range aggs {
@@ -102,7 +104,7 @@ func Reconcile(snapshot neighbor.Snapshot, inventory Inventory) View {
 		} else if len(aggs) > 1 {
 			link.State = Conflicted
 			link.Confidence = 15
-			reasons["aggregation-id-mismatch"] = struct{}{}
+			reasons[ReasonAggregationMismatch] = struct{}{}
 		}
 		for r := range reasons {
 			link.Reasons = append(link.Reasons, r)
@@ -112,6 +114,7 @@ func Reconcile(snapshot neighbor.Snapshot, inventory Inventory) View {
 		view.Links = append(view.Links, link)
 	}
 	SortLinks(view.Links)
+	applyAdjudications(&view, adjudications, snapshot, inventory)
 	return view
 }
 
@@ -140,6 +143,12 @@ func (v View) Validate() error {
 		}
 		if l.State == Bilateral && len(l.Evidence) < 2 {
 			return fmt.Errorf("bilateral link lacks two observations")
+		}
+		if l.State == Suppressed && l.Adjudication == nil {
+			return fmt.Errorf("suppressed link %s has no adjudication", l.ID)
+		}
+		if l.Adjudication != nil && (l.Adjudication.WinnerSource == "" || l.Adjudication.LoserSource == "") {
+			return fmt.Errorf("link %s has malformed adjudication", l.ID)
 		}
 	}
 	return nil
@@ -183,10 +192,17 @@ func Diff(before, after View) []LinkChange {
 		case !bok:
 			aa := a
 			out = append(out, LinkChange{Kind: "removed", Before: &aa})
-		case a.State != b.State || a.Confidence != b.Confidence || a.AggregationID != b.AggregationID || len(a.Evidence) != len(b.Evidence):
+		case a.State != b.State || a.Confidence != b.Confidence || a.AggregationID != b.AggregationID || len(a.Evidence) != len(b.Evidence) || adjudicationID(a) != adjudicationID(b):
 			aa, bb := a, b
 			out = append(out, LinkChange{Kind: "changed", Before: &aa, After: &bb})
 		}
 	}
 	return out
+}
+
+func adjudicationID(link Link) string {
+	if link.Adjudication == nil {
+		return ""
+	}
+	return link.Adjudication.ID
 }

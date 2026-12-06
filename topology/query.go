@@ -146,10 +146,11 @@ func (v View) Bundles() []Bundle {
 }
 
 type EndpointDegree struct {
-	Endpoint string `json:"endpoint"`
-	Total    int    `json:"total"`
-	Trusted  int    `json:"trusted"`
-	Conflict int    `json:"conflict"`
+	Endpoint   string `json:"endpoint"`
+	Total      int    `json:"total"`
+	Trusted    int    `json:"trusted"`
+	Conflict   int    `json:"conflict"`
+	Suppressed int    `json:"suppressed"`
 }
 
 func (v View) Degrees() []EndpointDegree {
@@ -167,6 +168,9 @@ func (v View) Degrees() []EndpointDegree {
 		}
 		if state == Conflicted {
 			degree.Conflict++
+		}
+		if state == Suppressed {
+			degree.Suppressed++
 		}
 	}
 	for _, link := range v.Links {

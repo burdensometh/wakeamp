@@ -67,6 +67,12 @@ func applyEvent(t *neighbor.Table, e Event) error {
 			return nil
 		}
 		return err
+	case Adjudicate:
+		// A ruling annotates evidence rather than changing the neighbor table.
+		if e.Adjudication == nil {
+			return errors.New("adjudicate event missing adjudication")
+		}
+		return nil
 	default:
 		return fmt.Errorf("unknown event kind %q", e.Kind)
 	}
@@ -233,6 +239,11 @@ func (s *Store) Recover(t *neighbor.Table, at time.Time) (Recovery, error) {
 		}
 		if err := t.Restore(next); err != nil {
 			return receipt, err
+		}
+		for _, ev := range env.Batch.Events {
+			if ev.Kind == Adjudicate && ev.Adjudication != nil {
+				receipt.Adjudications = append(receipt.Adjudications, *ev.Adjudication)
+			}
 		}
 		s.seen[env.Batch.ID] = sum
 		receipt.BatchesApplied++

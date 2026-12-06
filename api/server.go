@@ -35,6 +35,9 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /v1/diff", s.diff)
 	s.mux.HandleFunc("GET /v1/statistics", s.statistics)
 	s.mux.HandleFunc("GET /v1/links/{id}/explanation", s.explain)
+	s.mux.HandleFunc("GET /v1/conflicts", s.conflicts)
+	s.mux.HandleFunc("GET /v1/adjudications", s.adjudications)
+	s.mux.HandleFunc("POST /v1/adjudications", s.recordAdjudication)
 	s.mux.HandleFunc("POST /v1/observations", s.observation)
 	s.mux.HandleFunc("POST /v1/frames", s.frame)
 	s.mux.HandleFunc("POST /v1/batches", s.batch)
@@ -126,6 +129,38 @@ func (s *Server) explain(w http.ResponseWriter, r *http.Request) {
 		Generation: view.Generation,
 		Data:       explanation,
 	})
+}
+
+type adjudicationRequest struct {
+	RemoteKey    string `json:"remote_key"`
+	WinnerSource string `json:"winner_source"`
+	LoserSource  string `json:"loser_source"`
+	Operator     string `json:"operator"`
+	Note         string `json:"note"`
+}
+
+func (s *Server) conflicts(w http.ResponseWriter, r *http.Request) {
+	view := s.service.View()
+	writeJSON(w, http.StatusOK, response{OK: true, Generation: view.Generation, Data: s.service.AdjudicationCandidates()})
+}
+
+func (s *Server) adjudications(w http.ResponseWriter, r *http.Request) {
+	view := s.service.View()
+	writeJSON(w, http.StatusOK, response{OK: true, Generation: view.Generation, Data: s.service.AdjudicationStatuses()})
+}
+
+func (s *Server) recordAdjudication(w http.ResponseWriter, r *http.Request) {
+	var in adjudicationRequest
+	if !decode(w, r, s.maxBody, &in) {
+		return
+	}
+	ruling, err := s.service.RecordAdjudication(in.RemoteKey, in.WinnerSource, in.LoserSource, in.Operator, in.Note)
+	if err != nil {
+		fail(w, http.StatusUnprocessableEntity, err)
+		return
+	}
+	view := s.service.View()
+	writeJSON(w, http.StatusCreated, response{OK: true, Generation: view.Generation, Data: ruling})
 }
 
 func (s *Server) observation(w http.ResponseWriter, r *http.Request) {

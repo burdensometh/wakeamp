@@ -25,14 +25,17 @@ func Explain(link Link) Explanation {
 	reverse := false
 	for _, evidence := range link.Evidence {
 		explanation.Sources[evidence.Source] = evidence.Sequence
-		explanation.Facts = append(explanation.Facts,
-			fmt.Sprintf("%s observed %s -> %s until %s",
-				evidence.Source,
-				evidence.Local.Key(),
-				evidence.Remote.Key(),
-				evidence.Deadline.UTC().Format("2006-01-02T15:04:05.000000000Z"),
-			),
+		fact := fmt.Sprintf("%s observed %s -> %s until %s",
+			evidence.Source,
+			evidence.Local.Key(),
+			evidence.Remote.Key(),
+			evidence.Deadline.UTC().Format("2006-01-02T15:04:05.000000000Z"),
 		)
+		// Suppressed evidence is still explained; it is marked, not removed.
+		if evidence.Suppressed {
+			fact += " [suppressed by adjudication]"
+		}
+		explanation.Facts = append(explanation.Facts, fact)
 		if evidence.Local.Key() == link.A.Key() && evidence.Remote.Key() == link.B.Key() {
 			forward = true
 		}
@@ -59,8 +62,17 @@ func Explain(link Link) Explanation {
 		explanation.Summary = "only one direction currently has live evidence"
 	case Conflicted:
 		explanation.Summary = "live evidence cannot be reduced to one unambiguous physical link"
+	case Suppressed:
+		explanation.Summary = "evidence retained but suppressed by a recorded human adjudication"
 	default:
 		explanation.Summary = "unknown link state"
+	}
+	if link.Adjudication != nil {
+		explanation.Contradictions = append(explanation.Contradictions,
+			fmt.Sprintf("adjudication %s by %s chose %s over %s",
+				link.Adjudication.ID, link.Adjudication.Operator,
+				link.Adjudication.WinnerSource, link.Adjudication.LoserSource))
+		sort.Strings(explanation.Contradictions)
 	}
 	return explanation
 }

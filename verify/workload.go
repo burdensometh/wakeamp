@@ -21,8 +21,9 @@ type FabricOptions struct {
 }
 
 type Fabric struct {
-	Inventory    topology.Inventory   `json:"inventory"`
-	Observations []packet.Observation `json:"observations"`
+	Inventory     topology.Inventory      `json:"inventory"`
+	Observations  []packet.Observation    `json:"observations"`
+	Adjudications []topology.Adjudication `json:"adjudications,omitempty"`
 }
 
 func agentName(index int) string {
@@ -126,9 +127,9 @@ func RunFabric(f Fabric, at time.Time) (WorkloadResult, error) {
 	if err != nil {
 		return WorkloadResult{}, err
 	}
-	online := topology.Reconcile(snapshot, f.Inventory)
-	reference := ColdReconcile(snapshot, f.Inventory)
-	report := Audit(snapshot, online, f.Inventory)
+	online := topology.Reconcile(snapshot, f.Inventory, f.Adjudications)
+	reference := ColdReconcile(snapshot, f.Inventory, f.Adjudications)
+	report := Audit(snapshot, online, f.Inventory, f.Adjudications)
 	result := WorkloadResult{
 		Observations: len(f.Observations),
 		Links:        len(online.Links),

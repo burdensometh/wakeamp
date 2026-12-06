@@ -15,16 +15,17 @@ import (
 )
 
 type Service struct {
-	mu        sync.RWMutex
-	clock     expiry.Clock
-	manual    *expiry.ManualClock
-	table     *neighbor.Table
-	scheduler *expiry.Scheduler
-	inventory topology.Inventory
-	store     *state.Store
-	views     map[uint64]topology.View
-	viewOrder []uint64
-	maxViews  int
+	mu            sync.RWMutex
+	clock         expiry.Clock
+	manual        *expiry.ManualClock
+	table         *neighbor.Table
+	scheduler     *expiry.Scheduler
+	inventory     topology.Inventory
+	store         *state.Store
+	views         map[uint64]topology.View
+	viewOrder     []uint64
+	maxViews      int
+	adjudications []topology.Adjudication
 }
 
 type Options struct {
@@ -49,8 +50,12 @@ func New(opts Options) (*Service, error) {
 	if m, ok := opts.Clock.(*expiry.ManualClock); ok {
 		svc.manual = m
 	}
-	if _, err := st.Recover(svc.table, opts.Clock.Now()); err != nil {
+	receipt, err := st.Recover(svc.table, opts.Clock.Now())
+	if err != nil {
 		return nil, err
+	}
+	for _, record := range receipt.Adjudications {
+		svc.adjudications = append(svc.adjudications, topology.FromStored(record))
 	}
 	svc.rebuildSchedule()
 	svc.rememberView()
@@ -67,9 +72,11 @@ func (s *Service) rebuildSchedule() {
 }
 func (s *Service) rememberView() topology.View {
 	snap := s.table.Snapshot(s.clock.Now())
-	view := topology.Reconcile(snap, s.inventory)
+	view := topology.Reconcile(snap, s.inventory, s.adjudications)
+	if _, exists := s.views[view.Generation]; !exists {
+		s.viewOrder = append(s.viewOrder, view.Generation)
+	}
 	s.views[view.Generation] = view
-	s.viewOrder = append(s.viewOrder, view.Generation)
 	if len(s.viewOrder) > s.maxViews {
 		delete(s.views, s.viewOrder[0])
 		s.viewOrder = s.viewOrder[1:]
@@ -130,6 +137,23 @@ func (s *Service) CommitBatch(id string, events []state.Event) (neighbor.Snapsho
 	if err != nil {
 		return neighbor.Snapshot{}, err
 	}
+	// A generic batch may carry adjudication events too; register them so the
+	// in-memory registry matches the journal without requiring a restart.
+	known := map[string]struct{}{}
+	for _, ruling := range s.adjudications {
+		known[ruling.ID] = struct{}{}
+	}
+	for _, event := range events {
+		if event.Kind != state.Adjudicate || event.Adjudication == nil {
+			continue
+		}
+		if _, ok := known[event.Adjudication.ID]; ok {
+			continue
+		}
+		ruling := topology.FromStored(*event.Adjudication)
+		s.adjudications = append(s.adjudications, ruling)
+		known[ruling.ID] = struct{}{}
+	}
 	s.rebuildSchedule()
 	s.rememberView()
 	return snap, nil
@@ -164,7 +188,7 @@ func (s *Service) Snapshot() neighbor.Snapshot {
 func (s *Service) View() topology.View {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return topology.Reconcile(s.table.Snapshot(s.clock.Now()), s.inventory)
+	return topology.Reconcile(s.table.Snapshot(s.clock.Now()), s.inventory, s.adjudications)
 }
 func (s *Service) ViewAt(g uint64) (topology.View, bool) {
 	s.mu.RLock()
@@ -179,14 +203,14 @@ func (s *Service) Diff(from uint64) ([]topology.LinkChange, error) {
 	if !ok {
 		return nil, fmt.Errorf("generation %d not retained", from)
 	}
-	current := topology.Reconcile(s.table.Snapshot(s.clock.Now()), s.inventory)
+	current := topology.Reconcile(s.table.Snapshot(s.clock.Now()), s.inventory, s.adjudications)
 	return topology.Diff(old, current), nil
 }
 func (s *Service) Verify() error {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	snap := s.table.Snapshot(s.clock.Now())
-	return verify.Check(snap, topology.Reconcile(snap, s.inventory), s.inventory)
+	return verify.Check(snap, topology.Reconcile(snap, s.inventory, s.adjudications), s.inventory, s.adjudications)
 }
 
 type Statistics struct {
@@ -198,7 +222,7 @@ func (s *Service) Statistics() Statistics {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	snapshot := s.table.Snapshot(s.clock.Now())
-	view := topology.Reconcile(snapshot, s.inventory)
+	view := topology.Reconcile(snapshot, s.inventory, s.adjudications)
 	return Statistics{
 		Neighbors: snapshot.Statistics(),
 		Topology:  view.Statistics(),
@@ -208,7 +232,7 @@ func (s *Service) Statistics() Statistics {
 func (s *Service) ExplainLink(id string) (topology.Explanation, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	view := topology.Reconcile(s.table.Snapshot(s.clock.Now()), s.inventory)
+	view := topology.Reconcile(s.table.Snapshot(s.clock.Now()), s.inventory, s.adjudications)
 	return view.Explain(id)
 }
 
@@ -216,8 +240,8 @@ func (s *Service) Audit() verify.Report {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	snapshot := s.table.Snapshot(s.clock.Now())
-	view := topology.Reconcile(snapshot, s.inventory)
-	return verify.Audit(snapshot, view, s.inventory)
+	view := topology.Reconcile(snapshot, s.inventory, s.adjudications)
+	return verify.Audit(snapshot, view, s.inventory, s.adjudications)
 }
 
 func (s *Service) Save() error {

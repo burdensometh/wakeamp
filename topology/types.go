@@ -23,6 +23,16 @@ const (
 	SingleSided LinkState = "single-sided"
 	Bilateral   LinkState = "bilateral"
 	Conflicted  LinkState = "conflicted"
+	// Suppressed marks evidence that still exists but lost a recorded human
+	// adjudication for the same remote endpoint. It is retained, never deleted.
+	Suppressed LinkState = "suppressed"
+)
+
+// Conflict reason identifiers shared by the online and cold reconciliations.
+const (
+	ReasonMissingReverse           = "missing-reverse-observation"
+	ReasonEndpointObservedMultiple = "endpoint-observed-from-multiple-ports"
+	ReasonAggregationMismatch      = "aggregation-id-mismatch"
 )
 
 type Evidence struct {
@@ -34,25 +44,30 @@ type Evidence struct {
 	Deadline      time.Time `json:"deadline"`
 	AggregationID string    `json:"aggregation_id,omitempty"`
 	FrameDigest   string    `json:"frame_digest,omitempty"`
+	// Suppressed means the observation is still live evidence but a human
+	// adjudication chose the competing claim for the same remote endpoint.
+	Suppressed bool `json:"suppressed,omitempty"`
 }
 
 type Link struct {
-	ID            string     `json:"id"`
-	A             Endpoint   `json:"a"`
-	B             Endpoint   `json:"b"`
-	State         LinkState  `json:"state"`
-	Confidence    int        `json:"confidence"`
-	AggregationID string     `json:"aggregation_id,omitempty"`
-	Evidence      []Evidence `json:"evidence"`
-	Reasons       []string   `json:"reasons,omitempty"`
-	Generation    uint64     `json:"generation"`
+	ID            string           `json:"id"`
+	A             Endpoint         `json:"a"`
+	B             Endpoint         `json:"b"`
+	State         LinkState        `json:"state"`
+	Confidence    int              `json:"confidence"`
+	AggregationID string           `json:"aggregation_id,omitempty"`
+	Evidence      []Evidence       `json:"evidence"`
+	Reasons       []string         `json:"reasons,omitempty"`
+	Adjudication  *AdjudicationRef `json:"adjudication,omitempty"`
+	Generation    uint64           `json:"generation"`
 }
 
 type View struct {
-	Generation    uint64    `json:"generation"`
-	At            time.Time `json:"at"`
-	Links         []Link    `json:"links"`
-	UnknownAgents []string  `json:"unknown_agents,omitempty"`
+	Generation    uint64               `json:"generation"`
+	At            time.Time            `json:"at"`
+	Links         []Link               `json:"links"`
+	UnknownAgents []string             `json:"unknown_agents,omitempty"`
+	Adjudications []AdjudicationStatus `json:"adjudications,omitempty"`
 }
 
 type Inventory struct {
