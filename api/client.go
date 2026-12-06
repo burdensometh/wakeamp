@@ -118,6 +118,19 @@ func (c *Client) Links(ctx context.Context) (topology.View, error) {
 	return view, nil
 }
 
+// LogicalLinks fetches the evidence-preserving logical aggregation projection.
+func (c *Client) LogicalLinks(ctx context.Context) ([]topology.LogicalLink, error) {
+	var envelope response
+	if err := c.do(ctx, http.MethodGet, "/v1/logical-links", nil, &envelope); err != nil {
+		return nil, err
+	}
+	var links []topology.LogicalLink
+	if err := dataInto(envelope, &links); err != nil {
+		return nil, err
+	}
+	return links, nil
+}
+
 func (c *Client) Observe(ctx context.Context, observation packet.Observation) (neighbor.ApplyResult, error) {
 	var envelope response
 	if err := c.do(ctx, http.MethodPost, "/v1/observations", observation, &envelope); err != nil {

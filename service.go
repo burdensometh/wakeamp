@@ -166,6 +166,13 @@ func (s *Service) View() topology.View {
 	defer s.mu.RUnlock()
 	return topology.Reconcile(s.table.Snapshot(s.clock.Now()), s.inventory)
 }
+
+// LogicalLinks returns the evidence-preserving logical aggregation projection
+// of the current physical view. Physical links and their evidence remain
+// authoritative; this is a derived presentation layer.
+func (s *Service) LogicalLinks() []topology.LogicalLink {
+	return s.View().LogicalLinks()
+}
 func (s *Service) ViewAt(g uint64) (topology.View, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()

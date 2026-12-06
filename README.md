@@ -31,6 +31,7 @@ Useful endpoints:
 
 - `GET /v1/neighbors` returns the generation-bound observation snapshot.
 - `GET /v1/links` returns the current derived physical-link view.
+- `GET /v1/logical-links` returns physical LLDP members grouped into logical aggregation links (see below).
 - `GET /v1/diff?from=<generation>` compares a retained view with the current view.
 - `GET /v1/statistics` returns neighbor and physical-link counts bound to one generation.
 - `GET /v1/links/<id>/explanation` lists the evidence, missing direction, and contradictions behind one link.
@@ -55,11 +56,20 @@ The production hook interface exists to let an embedding process observe durable
 - Expiry removes evidence from derived topology; snapshots keep the terminal status so a restart cannot resurrect it.
 - Every API result is tied to a neighbor generation. Diff requests never mix rows from separate generations.
 
+## Logical aggregation links
+
+`GET /v1/logical-links` (and `topology.View.LogicalLinks`) projects the physical view into logical lines for LLDP members that carry one consistent aggregation identifier (`aggregation_id`, decoded from the WakeAmp organization TLV).
+
+- **Evidence is preserved per physical member.** Each `LogicalLink` lists its `members` (the stable physical `link_id`, endpoints, state, confidence and the member's own `evidence`) and a flattened `evidence` array containing every source observation. The physical `/v1/links` view remains the authoritative layer; aggregation never rewrites it.
+- **Consistent identifiers form one logical line.** Members whose advertised aggregation identifiers agree on a single label are grouped under a stable `log-<hash>` identity derived only from that label. The identity does not depend on the current member set, so removing a member leaves the logical line and every healthy member's physical `link_id` unchanged.
+- **Degradation is monotonic.** The logical state is the conservative rollup of its members: it is `bilateral` only when every member is bilateral; any single-sided member makes the logical link `single-sided` with `degraded: true` and confidence equal to the weakest member. Healthy siblings can never supply the missing direction or promote the group.
+- **End-point conflicts are reported, never resolved by picking a side.** If one member's two ends advertise different aggregation identifiers, the member is emitted as its own `conflicted` logical link with empty `aggregation_id` and a `conflicts` record listing both sides' identifiers and sources. It is not folded into either label group.
+
 ## Repository layout
 
 - `packet`: Ethernet/LLDP and v1 observation codecs.
 - `neighbor`: authoritative observation table and lifecycle.
-- `topology`: online link reconciliation and view diffs.
+- `topology`: online link reconciliation, logical aggregation projection and view diffs.
 - `expiry`: clocks and deadline scheduling.
 - `state`: journal, snapshots, batch commit and v1 import.
 - `api`: HTTP contracts.
