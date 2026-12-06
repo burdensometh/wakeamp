@@ -43,3 +43,36 @@ func BenchmarkLargeFabricReconcile(b *testing.B) {
 		_ = topology.Reconcile(snap, inv)
 	}
 }
+
+func TestOracleMatchesPendingAndSuperseded(t *testing.T) {
+	at := time.Unix(100, 0).UTC()
+	table := neighbor.NewTable()
+	inv := topology.Inventory{Agents: map[string]topology.Agent{
+		"a": {Chassis: packet.Identity{Subtype: 7, Value: "a"}},
+		"b": {Chassis: packet.Identity{Subtype: 7, Value: "b"}},
+		"c": {Chassis: packet.Identity{Subtype: 7, Value: "c"}},
+	}}
+	apply := func(agent, local, remote, rport string, at time.Time) {
+		t.Helper()
+		if _, err := table.Apply(packet.Observation{Agent: agent, LocalPort: local, Chassis: packet.Identity{Subtype: 7, Value: remote}, Port: packet.Identity{Subtype: 5, Value: rport}, TTL: time.Hour, Sequence: 1, ReceivedAt: at}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	apply("a", "eth1", "b", "eth9", at)
+	apply("b", "eth9", "a", "eth1", at)
+	apply("c", "eth2", "b", "eth9", at.Add(time.Second))
+
+	snap := table.Snapshot(at.Add(2 * time.Second))
+	online := topology.Reconcile(snap, inv)
+	if diff := Compare(online, ColdReconcile(snap, inv)); len(diff) != 0 {
+		t.Fatalf("oracle differs on pending view %#v", diff)
+	}
+
+	// Stale-refresh: c/eth2 departed, so its later claim is superseded via the
+	// predicate and must not make b/eth9's new authority pending.
+	stale := func(remote, local string) bool { return remote == "7:b/eth9" && local == "7:c/eth2" }
+	onlineStale := topology.ReconcileWith(snap, inv, stale)
+	if diff := Compare(onlineStale, ColdReconcileWith(snap, inv, stale)); len(diff) != 0 {
+		t.Fatalf("oracle differs with staleness %#v", diff)
+	}
+}

@@ -39,6 +39,25 @@ Useful endpoints:
 - `POST /v1/snapshot` writes an atomic state snapshot.
 - `GET /v1/verify` compares online reconciliation with the independent cold implementation.
 - `GET /v1/audit` returns field-level invariant violations and the independent comparison report.
+- `GET /v1/moves` returns the most recent remote-endpoint relocations, classified as `candidate`, `confirmed`, or `conflict` and bound to the generation where they were detected.
+
+## Remote-endpoint movement
+
+When a remote endpoint starts appearing on a new local port, the transition is
+classified rather than applied immediately:
+
+- `candidate` — the new port has a single-sided observation; the old location
+  is retained and marked `pending` while the reverse observation is awaited.
+- `confirmed` — a new bilateral link owns the endpoint and the old location has
+  departed. The move records whether the old evidence `expired` naturally or
+  was explicitly `withdrawn`, so its disappearance is explainable.
+- `conflict` — more than one source claims the endpoint or the claims cannot be
+  reduced to one link; nothing is chosen and nothing is deleted.
+
+A bilateral link is only marked `pending` when the competing single-sided
+claim is newer than the link's evidence. A delayed refresh from a port that
+already departed is marked `superseded` (or, in later views, suppressed by
+`MoveTracker`'s departure history) and never pulls a completed move back.
 
 ## State and recovery
 
@@ -51,15 +70,17 @@ The production hook interface exists to let an embedding process observe durable
 - A local source is `(agent, canonical local port)`; an old sequence cannot revive a newer withdrawal.
 - A remote endpoint is `(LLDP chassis subtype/value, port subtype/value)`.
 - A physical link is bilateral only when both directed endpoint pairs agree.
+- A new single-sided claim at another local port does not displace a bilateral link; the link is retained and marked pending until reverse evidence exists.
 - More than one local endpoint claiming the same remote endpoint is conflicted rather than silently chosen.
-- Expiry removes evidence from derived topology; snapshots keep the terminal status so a restart cannot resurrect it.
+- A completed move is sticky: a delayed refresh from the old port is superseded and cannot restore the old bilateral link.
+- Expiry removes evidence from derived topology; snapshots keep the terminal status so a restart cannot resurrect it. Move detection distinguishes natural expiry from explicit withdrawal.
 - Every API result is tied to a neighbor generation. Diff requests never mix rows from separate generations.
 
 ## Repository layout
 
 - `packet`: Ethernet/LLDP and v1 observation codecs.
 - `neighbor`: authoritative observation table and lifecycle.
-- `topology`: online link reconciliation and view diffs.
+- `topology`: online link reconciliation, view diffs, and remote-endpoint move tracking.
 - `expiry`: clocks and deadline scheduling.
 - `state`: journal, snapshots, batch commit and v1 import.
 - `api`: HTTP contracts.

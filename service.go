@@ -22,9 +22,12 @@ type Service struct {
 	scheduler *expiry.Scheduler
 	inventory topology.Inventory
 	store     *state.Store
+	tracker   *topology.MoveTracker
 	views     map[uint64]topology.View
 	viewOrder []uint64
 	maxViews  int
+	moves     []topology.Move
+	movesAt   uint64
 }
 
 type Options struct {
@@ -45,7 +48,7 @@ func New(opts Options) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
-	svc := &Service{clock: opts.Clock, table: neighbor.NewTable(), scheduler: expiry.NewScheduler(), inventory: opts.Inventory, store: st, views: map[uint64]topology.View{}, maxViews: 128}
+	svc := &Service{clock: opts.Clock, table: neighbor.NewTable(), scheduler: expiry.NewScheduler(), inventory: opts.Inventory, store: st, tracker: topology.NewMoveTracker(), views: map[uint64]topology.View{}, maxViews: 128}
 	if m, ok := opts.Clock.(*expiry.ManualClock); ok {
 		svc.manual = m
 	}
@@ -65,14 +68,23 @@ func (s *Service) rebuildSchedule() {
 		}
 	}
 }
+func (s *Service) reconcileLocked(snap neighbor.Snapshot) topology.View {
+	return s.tracker.ReconcileSnapshot(snap, s.inventory)
+}
+
 func (s *Service) rememberView() topology.View {
 	snap := s.table.Snapshot(s.clock.Now())
-	view := topology.Reconcile(snap, s.inventory)
+	view := s.reconcileLocked(snap)
 	s.views[view.Generation] = view
 	s.viewOrder = append(s.viewOrder, view.Generation)
 	if len(s.viewOrder) > s.maxViews {
 		delete(s.views, s.viewOrder[0])
 		s.viewOrder = s.viewOrder[1:]
+	}
+	ends := topology.TerminalEnds(snap)
+	if moves := s.tracker.Observe(view, ends); len(moves) > 0 {
+		s.moves = moves
+		s.movesAt = view.Generation
 	}
 	return view
 }
@@ -164,7 +176,7 @@ func (s *Service) Snapshot() neighbor.Snapshot {
 func (s *Service) View() topology.View {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return topology.Reconcile(s.table.Snapshot(s.clock.Now()), s.inventory)
+	return s.tracker.ReconcileSnapshot(s.table.Snapshot(s.clock.Now()), s.inventory)
 }
 func (s *Service) ViewAt(g uint64) (topology.View, bool) {
 	s.mu.RLock()
@@ -179,14 +191,15 @@ func (s *Service) Diff(from uint64) ([]topology.LinkChange, error) {
 	if !ok {
 		return nil, fmt.Errorf("generation %d not retained", from)
 	}
-	current := topology.Reconcile(s.table.Snapshot(s.clock.Now()), s.inventory)
+	current := s.tracker.ReconcileSnapshot(s.table.Snapshot(s.clock.Now()), s.inventory)
 	return topology.Diff(old, current), nil
 }
 func (s *Service) Verify() error {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	snap := s.table.Snapshot(s.clock.Now())
-	return verify.Check(snap, topology.Reconcile(snap, s.inventory), s.inventory)
+	view := s.tracker.ReconcileSnapshot(snap, s.inventory)
+	return verify.CheckWith(snap, view, s.inventory, s.tracker.StaleFunc())
 }
 
 type Statistics struct {
@@ -198,7 +211,7 @@ func (s *Service) Statistics() Statistics {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	snapshot := s.table.Snapshot(s.clock.Now())
-	view := topology.Reconcile(snapshot, s.inventory)
+	view := s.tracker.ReconcileSnapshot(snapshot, s.inventory)
 	return Statistics{
 		Neighbors: snapshot.Statistics(),
 		Topology:  view.Statistics(),
@@ -208,7 +221,7 @@ func (s *Service) Statistics() Statistics {
 func (s *Service) ExplainLink(id string) (topology.Explanation, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	view := topology.Reconcile(s.table.Snapshot(s.clock.Now()), s.inventory)
+	view := s.tracker.ReconcileSnapshot(s.table.Snapshot(s.clock.Now()), s.inventory)
 	return view.Explain(id)
 }
 
@@ -216,8 +229,18 @@ func (s *Service) Audit() verify.Report {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	snapshot := s.table.Snapshot(s.clock.Now())
-	view := topology.Reconcile(snapshot, s.inventory)
-	return verify.Audit(snapshot, view, s.inventory)
+	view := s.tracker.ReconcileSnapshot(snapshot, s.inventory)
+	return verify.AuditWith(snapshot, view, s.inventory, s.tracker.StaleFunc())
+}
+
+// Moves returns the most recent move transitions observed, bound to the
+// generation at which they were detected.
+func (s *Service) Moves() (uint64, []topology.Move) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]topology.Move, len(s.moves))
+	copy(out, s.moves)
+	return s.movesAt, out
 }
 
 func (s *Service) Save() error {

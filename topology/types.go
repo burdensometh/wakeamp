@@ -45,7 +45,20 @@ type Link struct {
 	AggregationID string     `json:"aggregation_id,omitempty"`
 	Evidence      []Evidence `json:"evidence"`
 	Reasons       []string   `json:"reasons,omitempty"`
-	Generation    uint64     `json:"generation"`
+	// Pending marks a bilateral link whose authority is provisional because
+	// another local port currently claims the same remote endpoint with a
+	// single-sided observation. The bilateral link and its reverse evidence
+	// are retained, but the move is not final until the competing claim either
+	// gains its own reverse observation or expires.
+	Pending bool `json:"pending,omitempty"`
+	// Superseded marks a single-sided claim that lost to a bilateral authority
+	// for the same remote endpoint. It may be a stale refresh from the old
+	// location after a move already completed or a new claim awaiting reverse
+	// evidence. Either way it is retained as evidence but never becomes the
+	// authority.
+	Superseded bool `json:"superseded,omitempty"`
+	// Generation is the neighbor generation this link was projected from.
+	Generation uint64 `json:"generation"`
 }
 
 type View struct {

@@ -218,3 +218,20 @@ func (c *Client) Explain(ctx context.Context, id string) (topology.Explanation, 
 	}
 	return explanation, nil
 }
+
+type MoveReport struct {
+	Generation uint64          `json:"generation"`
+	Moves      []topology.Move `json:"moves"`
+}
+
+func (c *Client) Moves(ctx context.Context) (MoveReport, error) {
+	var envelope response
+	if err := c.do(ctx, http.MethodGet, "/v1/moves", nil, &envelope); err != nil {
+		return MoveReport{}, err
+	}
+	var report MoveReport
+	if err := dataInto(envelope, &report); err != nil {
+		return MoveReport{}, err
+	}
+	return report, nil
+}

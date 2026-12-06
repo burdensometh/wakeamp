@@ -31,6 +31,12 @@ func (r *Report) add(code, object, message, severity string) {
 }
 
 func Audit(snapshot neighbor.Snapshot, view topology.View, inventory topology.Inventory) Report {
+	return AuditWith(snapshot, view, inventory, nil)
+}
+
+// AuditWith is Audit with the staleness predicate used to build view, so the
+// independent reference applies the same departed-port rule.
+func AuditWith(snapshot neighbor.Snapshot, view topology.View, inventory topology.Inventory, stale func(remote, local string) bool) Report {
 	report := Report{Generation: snapshot.Generation}
 	report.Checks++
 	if snapshot.Generation != view.Generation {
@@ -92,7 +98,7 @@ func Audit(snapshot neighbor.Snapshot, view topology.View, inventory topology.In
 		}
 	}
 
-	reference := ColdReconcile(snapshot, inventory)
+	reference := ColdReconcileWith(snapshot, inventory, stale)
 	for _, mismatch := range Compare(view, reference) {
 		report.Checks++
 		report.add("oracle-mismatch", mismatch.LinkID,

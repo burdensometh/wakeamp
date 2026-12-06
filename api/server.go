@@ -32,6 +32,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /health", s.health)
 	s.mux.HandleFunc("GET /v1/neighbors", s.neighbors)
 	s.mux.HandleFunc("GET /v1/links", s.links)
+	s.mux.HandleFunc("GET /v1/moves", s.moves)
 	s.mux.HandleFunc("GET /v1/diff", s.diff)
 	s.mux.HandleFunc("GET /v1/statistics", s.statistics)
 	s.mux.HandleFunc("GET /v1/links/{id}/explanation", s.explain)
@@ -87,6 +88,14 @@ func (s *Server) neighbors(w http.ResponseWriter, r *http.Request) {
 func (s *Server) links(w http.ResponseWriter, r *http.Request) {
 	view := s.service.View()
 	writeJSON(w, 200, response{OK: true, Generation: view.Generation, Data: view})
+}
+func (s *Server) moves(w http.ResponseWriter, r *http.Request) {
+	generation, moves := s.service.Moves()
+	writeJSON(w, http.StatusOK, response{
+		OK:         true,
+		Generation: generation,
+		Data:       map[string]any{"generation": generation, "moves": moves},
+	})
 }
 func (s *Server) diff(w http.ResponseWriter, r *http.Request) {
 	raw := r.URL.Query().Get("from")
